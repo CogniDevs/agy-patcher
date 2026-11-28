@@ -310,6 +310,8 @@ func patchInstallsCLI(installs []discovery.Install) int {
 			fmt.Printf(i18n.Get("scan_found")+"\n", ev.Install.Label, ev.Install.Path, ev.Install.Type)
 		case patcher.EvInstallNoPatchNeeded:
 			fmt.Printf("  "+i18n.Get("tui_log_jb_no_patch")+"\n", ev.Install.Label)
+		case patcher.EvInstallDeferred:
+			fmt.Printf("  %s: %v\n", ev.Install.Label, ev.Err)
 		case patcher.EvBinaryStart:
 			fmt.Printf(i18n.Get("patching_binary")+"\n", ev.Path)
 		case patcher.EvBinaryPatched:

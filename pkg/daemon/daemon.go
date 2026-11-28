@@ -667,6 +667,9 @@ func (s *Service) StartProxy() {
 	s.mu.Unlock()
 
 	s.AddLog("info", i18n.TFor(lang, "daemon_proxy_start_log"))
+	if !skipEnv && srv.Pool != nil {
+		srv.Pool.StartDNSAIRefresh(pCtx, "", proxy.DefaultDNSAIEndpointsURL)
+	}
 
 	readyCh := make(chan string, 1)
 	go func() {

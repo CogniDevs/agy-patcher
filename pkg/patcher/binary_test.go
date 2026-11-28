@@ -294,3 +294,45 @@ func TestCleanArtifacts(t *testing.T) {
 		t.Fatalf("expected temp file to be removed")
 	}
 }
+
+func TestIsImageLockedAndUpdaterDefer(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "language_server.exe")
+	if err := os.WriteFile(bin, []byte("head ineligible tail https_proxy"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if IsImageLocked(bin) {
+		t.Fatalf("expected unlocked temp binary")
+	}
+
+	busy, err := IsUpdaterBusy([]string{filepath.Join(dir, "missing-pending")})
+	if err != nil || busy {
+		t.Fatalf("expected IsUpdaterBusy=false for absent dir, got busy=%v err=%v", busy, err)
+	}
+
+	origCheck := checkUpdaterBusy
+	checkUpdaterBusy = func() bool { return true }
+	defer func() { checkUpdaterBusy = origCheck }()
+
+	var events []EngineEventCode
+	rep := ApplyInstalls([]discovery.Install{
+		{Path: dir, Type: discovery.TypeDesktop, Label: "Antigravity", BinaryPath: bin, Binaries: []string{bin}},
+	}, func(ev EngineEvent) {
+		events = append(events, ev.Code)
+	})
+	if !rep.HasErrors {
+		t.Fatalf("expected deferred install to record ErrUpdaterBusy")
+	}
+	if IsPatched(bin) {
+		t.Fatalf("expected binary not to be patched while updater is busy")
+	}
+	foundDeferred := false
+	for _, c := range events {
+		if c == EvInstallDeferred {
+			foundDeferred = true
+		}
+	}
+	if !foundDeferred {
+		t.Fatalf("expected EvInstallDeferred event, got %v", events)
+	}
+}

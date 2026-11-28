@@ -2143,6 +2143,8 @@ func (m *model) runPatchInstallsWithLogs(installs []discovery.Install) {
 			m.postLog(logInfo, fmt.Sprintf("%s (%s): %s", ev.Install.Label, ev.Install.Type, ev.Install.Path))
 		case patcher.EvInstallNoPatchNeeded:
 			m.postLog(logInfo, m.t("tui_log_jb_no_patch", ev.Install.Label))
+		case patcher.EvInstallDeferred:
+			m.postLog(logWarn, fmt.Sprintf("%s: %v", ev.Install.Label, ev.Err))
 		case patcher.EvBinarySkipped:
 			m.postLog(logInfo, m.t("tui_log_bin_skipped", filepath.Base(ev.Path)))
 		case patcher.EvBinaryPatched:

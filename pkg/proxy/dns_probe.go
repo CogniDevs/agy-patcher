@@ -9,11 +9,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	dnslist "agy-patcher/dns"
+	"agy-patcher/internal/hostenv"
 )
 
 const (
@@ -21,7 +24,27 @@ const (
 	DefaultRepoCatalogURL = "https://raw.githubusercontent.com/CogniDevs/agy-patcher/main/dns/providers.json"
 	// DefaultDNSAIEndpointsURL points to the live DNS-AI node manifest used as a best-effort IP refresh during catalog sync.
 	DefaultDNSAIEndpointsURL = "https://raw.githubusercontent.com/confeden/DNS-AI/main/endpoints.json"
+
+	// BuiltinDNSAISerial is the endpoints.json serial number matching the compiled-in DNS-AI fallback IPs.
+	BuiltinDNSAISerial   = 9
+	dnsAIRefreshInterval = 24 * time.Hour
+	dnsAICheckInterval   = 1 * time.Hour
 )
+
+// DNSAIEndpointsManifest models the upstream DNS-AI endpoints.json payload.
+type DNSAIEndpointsManifest struct {
+	Serial int      `json:"serial"`
+	V4     []string `json:"v4"`
+	V6     []string `json:"v6"`
+}
+
+// DNSAIEndpointsCache stores validated DNS-AI bootstrap IPs and fetch metadata on disk.
+type DNSAIEndpointsCache struct {
+	Serial    int       `json:"serial"`
+	V4        []string  `json:"v4"`
+	V6        []string  `json:"v6"`
+	FetchedAt time.Time `json:"fetched_at"`
+}
 
 // DNSCatalog models dns/providers.json for embedded defaults and remote sync.
 type DNSCatalog struct {
@@ -118,6 +141,9 @@ func ParseCatalog(raw []byte) (DNSCatalog, error) {
 				continue
 			}
 			target := strings.TrimSpace(p.Target)
+			if normKind == DNSKindDoH {
+				target = CleanEndpoint(target)
+			}
 			if target == "" {
 				continue
 			}
@@ -228,43 +254,218 @@ func fetchAndParseCatalog(ctx context.Context, client *http.Client, targetURL st
 	return ParseCatalog(raw)
 }
 
-func applyLiveDNSAINodes(ctx context.Context, client *http.Client, endpointsURL string, cat *DNSCatalog) {
-	subCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+// IsPublicIP reports whether ip is a globally routable unicast IP (not loopback, private, link-local, multicast, or unspecified).
+func IsPublicIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	return !ip.IsLoopback() &&
+		!ip.IsPrivate() &&
+		!ip.IsUnspecified() &&
+		!ip.IsMulticast() &&
+		!ip.IsLinkLocalUnicast() &&
+		!ip.IsLinkLocalMulticast()
+}
+
+// ParseDNSAIEndpoints validates a DNS-AI endpoints.json payload against minSerial and filters for public IPv4/IPv6 addresses.
+func ParseDNSAIEndpoints(raw []byte, minSerial int) (DNSAIEndpointsCache, error) {
+	var ep DNSAIEndpointsManifest
+	if err := json.Unmarshal(raw, &ep); err != nil {
+		return DNSAIEndpointsCache{}, fmt.Errorf("parse endpoints manifest: %w", err)
+	}
+	if ep.Serial <= 0 || ep.Serial < minSerial {
+		return DNSAIEndpointsCache{}, fmt.Errorf("stale or invalid endpoints serial %d (min %d)", ep.Serial, minSerial)
+	}
+
+	seen := make(map[string]bool)
+	var validV4, validV6 []string
+	for _, s := range ep.V4 {
+		ip := net.ParseIP(strings.TrimSpace(s))
+		if ip == nil || ip.To4() == nil || !IsPublicIP(ip) {
+			continue
+		}
+		str := ip.String()
+		if !seen[str] {
+			seen[str] = true
+			validV4 = append(validV4, str)
+		}
+	}
+	for _, s := range ep.V6 {
+		ip := net.ParseIP(strings.TrimSpace(s))
+		if ip == nil || ip.To4() != nil || ip.To16() == nil || !IsPublicIP(ip) {
+			continue
+		}
+		str := ip.String()
+		if !seen[str] {
+			seen[str] = true
+			validV6 = append(validV6, str)
+		}
+	}
+	if len(validV4) == 0 && len(validV6) == 0 {
+		return DNSAIEndpointsCache{}, errors.New("endpoints manifest contains no valid public IPs")
+	}
+
+	return DNSAIEndpointsCache{
+		Serial:    ep.Serial,
+		V4:        validV4,
+		V6:        validV6,
+		FetchedAt: time.Now().UTC(),
+	}, nil
+}
+
+func (c DNSAIEndpointsCache) allIPs() []string {
+	out := make([]string, 0, len(c.V4)+len(c.V6))
+	out = append(out, c.V4...)
+	out = append(out, c.V6...)
+	return out
+}
+
+// DNSAIEndpointsCachePath returns the OS-appropriate path for cached DNS-AI endpoints.
+func DNSAIEndpointsCachePath() (string, error) {
+	dir, err := hostenv.AppConfigDir(hostenv.AppDirName)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "dns_ai_endpoints.json"), nil
+}
+
+// LoadDNSAIEndpointsCache loads and validates a cached DNS-AI endpoints file from disk.
+func LoadDNSAIEndpointsCache(path string) (DNSAIEndpointsCache, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return DNSAIEndpointsCache{}, err
+	}
+	var c DNSAIEndpointsCache
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return DNSAIEndpointsCache{}, err
+	}
+	parsed, err := ParseDNSAIEndpoints(raw, BuiltinDNSAISerial)
+	if err != nil {
+		return DNSAIEndpointsCache{}, err
+	}
+	parsed.FetchedAt = c.FetchedAt
+	return parsed, nil
+}
+
+// SaveDNSAIEndpointsCache atomically persists the DNS-AI endpoints cache to disk.
+func SaveDNSAIEndpointsCache(path string, cache DNSAIEndpointsCache) error {
+	if path == "" {
+		return errors.New("empty endpoints cache path")
+	}
+	data, err := json.MarshalIndent(cache, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	return hostenv.WriteFileAtomic(path, data, 0644, nil)
+}
+
+// FetchDNSAIEndpoints downloads and validates the latest DNS-AI endpoints manifest.
+func FetchDNSAIEndpoints(ctx context.Context, client *http.Client, endpointsURL string, minSerial int) (DNSAIEndpointsCache, error) {
+	if strings.TrimSpace(endpointsURL) == "" {
+		endpointsURL = DefaultDNSAIEndpointsURL
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Second}
+	}
+	subCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(subCtx, http.MethodGet, endpointsURL, nil)
 	if err != nil {
-		return
+		return DNSAIEndpointsCache{}, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return
+		return DNSAIEndpointsCache{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return
+		return DNSAIEndpointsCache{}, fmt.Errorf("endpoints HTTP %d", resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	if err != nil {
-		return
+		return DNSAIEndpointsCache{}, err
 	}
-	var ep struct {
-		V4 []string `json:"v4"`
+	return ParseDNSAIEndpoints(raw, minSerial)
+}
+
+// RefreshDNSAIEndpoints loads cached endpoints, refreshes from endpointsURL if older than 24h (or uncached),
+// persists valid updates, and applies them to the ResolverPool.
+func (p *ResolverPool) RefreshDNSAIEndpoints(ctx context.Context, cachePath, endpointsURL string) (DNSAIEndpointsCache, bool, error) {
+	if p == nil {
+		return DNSAIEndpointsCache{}, false, errors.New("nil resolver pool")
 	}
-	if json.Unmarshal(raw, &ep) != nil {
-		return
-	}
-	var validV4 []string
-	for _, s := range ep.V4 {
-		if ip := net.ParseIP(strings.TrimSpace(s)); ip != nil && ip.To4() != nil {
-			validV4 = append(validV4, ip.String())
+	if cachePath == "" {
+		var err error
+		cachePath, err = DNSAIEndpointsCachePath()
+		if err != nil {
+			cachePath = ""
 		}
 	}
-	if len(validV4) == 0 {
+
+	minSerial := BuiltinDNSAISerial
+	var cached DNSAIEndpointsCache
+	haveCache := false
+	if cachePath != "" {
+		if c, err := LoadDNSAIEndpointsCache(cachePath); err == nil {
+			cached = c
+			haveCache = true
+			if c.Serial > minSerial {
+				minSerial = c.Serial
+			}
+			p.ApplyDNSAIFallbacks(c.allIPs())
+		}
+	}
+
+	if haveCache && !cached.FetchedAt.IsZero() && time.Since(cached.FetchedAt) < dnsAIRefreshInterval {
+		return cached, false, nil
+	}
+
+	fresh, err := FetchDNSAIEndpoints(ctx, nil, endpointsURL, minSerial)
+	if err != nil {
+		return cached, false, err
+	}
+	p.ApplyDNSAIFallbacks(fresh.allIPs())
+	if cachePath != "" {
+		_ = SaveDNSAIEndpointsCache(cachePath, fresh)
+	}
+	return fresh, true, nil
+}
+
+// StartDNSAIRefresh runs an immediate cache check/refresh and keeps DNS-AI endpoints refreshed every 24h until ctx is cancelled.
+func (p *ResolverPool) StartDNSAIRefresh(ctx context.Context, cachePath, endpointsURL string) {
+	if p == nil {
+		return
+	}
+	go func() {
+		_, _, _ = p.RefreshDNSAIEndpoints(ctx, cachePath, endpointsURL)
+		ticker := time.NewTicker(dnsAICheckInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_, _, _ = p.RefreshDNSAIEndpoints(ctx, cachePath, endpointsURL)
+			}
+		}
+	}()
+}
+
+func applyLiveDNSAINodes(ctx context.Context, client *http.Client, endpointsURL string, cat *DNSCatalog) {
+	subCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	parsed, err := FetchDNSAIEndpoints(subCtx, client, endpointsURL, 1)
+	if err != nil {
+		return
+	}
+	ips := parsed.allIPs()
+	if len(ips) == 0 {
 		return
 	}
 	for i := range cat.Providers {
-		if cat.Providers[i].Kind == DNSKindDoH && strings.EqualFold(cat.Providers[i].Target, DohURL) {
-			cat.Providers[i].FallbackIPs = validV4
+		if cat.Providers[i].Kind == DNSKindDoH && strings.EqualFold(CleanEndpoint(cat.Providers[i].Target), DohURL) {
+			cat.Providers[i].FallbackIPs = ips
 			break
 		}
 	}
@@ -484,14 +685,16 @@ func ProbeProviders(ctx context.Context, list []DNSProviderSpec, opts ProbeOptio
 				}
 				hr.IPs = cleanIPs
 				refSet := refByHost[h]
-				hr.Substituted = len(refSet) > 0 && !overlaps(cleanIPs, refSet)
+				subIPs, isSub := filterSubstitutedIPs(cleanIPs, refSet)
+				hr.Substituted = isSub
 				if hr.Substituted {
+					hr.IPs = subIPs
 					var lastTLSErr error
-					limit := len(cleanIPs)
+					limit := len(subIPs)
 					if limit > 2 {
 						limit = 2
 					}
-					for _, ip := range cleanIPs[:limit] {
+					for _, ip := range subIPs[:limit] {
 						tCtx, tCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 						tErr := tlsCheck(tCtx, ip, h)
 						tCancel()
@@ -555,6 +758,9 @@ func defaultTLSProbeCheck(ctx context.Context, ip, serverName string) error {
 	if err != nil {
 		return err
 	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+
 	tlsConn := tls.Client(conn, &tls.Config{
 		ServerName: serverName,
 		MinVersion: tls.VersionTLS12,
@@ -564,8 +770,7 @@ func defaultTLSProbeCheck(ctx context.Context, ip, serverName string) error {
 	} else {
 		_ = tlsConn.SetDeadline(time.Now().Add(2500 * time.Millisecond))
 	}
-	err = tlsConn.Handshake()
-	if err != nil {
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		_ = tlsConn.Close()
 		return err
 	}

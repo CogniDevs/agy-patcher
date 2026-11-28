@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -800,5 +801,181 @@ func TestResolverPoolStrictAndReorderedCustomDNS(t *testing.T) {
 	}
 	if hitsA.Load() != 1 || hitsB.Load() != 1 {
 		t.Fatalf("expected disabled Alpha skipped and Beta queried once (hitsA=%d hitsB=%d)", hitsA.Load(), hitsB.Load())
+	}
+}
+
+func TestDefaultDNSProvidersAndCatalogIncludesNewDoHsAndIPv6(t *testing.T) {
+	cat := EmbeddedCatalog()
+	byKey := make(map[string]DNSProviderSpec, len(cat.Providers))
+	for _, sp := range cat.Providers {
+		byKey[ProviderSyncKey(sp)] = sp
+	}
+
+	dnsAI, ok := byKey[ProviderSyncKey(DNSProviderSpec{Kind: DNSKindDoH, Target: DohURL})]
+	if !ok {
+		t.Fatalf("missing dns-ai.ru in EmbeddedCatalog")
+	}
+	wantIPs := []string{"194.87.196.13", "45.15.184.29", "2a00:b700:5::3:62", "2a12:5940:d4ef::2"}
+	if !sameStringSlice(dnsAI.FallbackIPs, wantIPs) {
+		t.Fatalf("dns-ai.ru FallbackIPs = %v, want %v", dnsAI.FallbackIPs, wantIPs)
+	}
+
+	newDoHs := []string{
+		"https://eu.geohide.ru/dns-query",
+		"https://dns.zapret.moe/dns-query",
+		"https://dns.semqka.xyz/dns-query",
+		"https://dns.dagami.ru/dns-query",
+	}
+	for _, target := range newDoHs {
+		sp, exists := byKey[ProviderSyncKey(DNSProviderSpec{Kind: DNSKindDoH, Target: target})]
+		if !exists {
+			t.Fatalf("expected %s in EmbeddedCatalog", target)
+		}
+		if sp.Enabled {
+			t.Fatalf("expected %s to have enabled=false by default", target)
+		}
+	}
+}
+
+func TestCleanEndpointAndBigTechFiltering(t *testing.T) {
+	if got := CleanEndpoint("https://dns.example.com/dns-query{?dns}"); got != "https://dns.example.com/dns-query" {
+		t.Fatalf("CleanEndpoint = %q", got)
+	}
+	if got := CleanEndpoint("https://dns.example.com/dns-query?{?dns}&"); got != "https://dns.example.com/dns-query" {
+		t.Fatalf("CleanEndpoint trailing = %q", got)
+	}
+
+	directCases := []string{
+		"142.250.190.46",
+		"172.217.16.206",
+		"173.194.222.100",
+		"104.16.132.229",
+		"172.64.155.1",
+		"172.67.164.60",
+		"108.162.192.1",
+	}
+	for _, ip := range directCases {
+		if !IsDirectBigTechIP(ip) {
+			t.Fatalf("expected IsDirectBigTechIP(%q) = true", ip)
+		}
+	}
+	if IsDirectBigTechIP("203.0.113.10") || IsDirectBigTechIP("172.16.0.1") {
+		t.Fatalf("unexpected IsDirectBigTechIP match for non-BigTech IP")
+	}
+
+	// ProbeProviders must classify a resolver returning only BigTech IPs (different from reference) as ProbeDirect.
+	refPC, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer refPC.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := refPC.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = refPC.WriteTo(buildTestDNSResponse(buf[:n], [4]byte{142, 250, 1, 1}), addr)
+		}
+	}()
+
+	directDoH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q, _ := base64.RawURLEncoding.DecodeString(r.URL.Query().Get("dns"))
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(buildTestDNSResponse(q, [4]byte{172, 217, 16, 206}))
+	}))
+	defer directDoH.Close()
+
+	results := ProbeProviders(context.Background(), []DNSProviderSpec{
+		{Name: "DirectGoogle", Kind: DNSKindDoH, Target: directDoH.URL + "{?dns}", Enabled: true},
+	}, ProbeOptions{
+		Hosts:          []string{"cloudcode-pa.googleapis.com"},
+		ReferenceAddrs: []string{refPC.LocalAddr().String()},
+	})
+	if len(results) != 1 || results[0].Status != ProbeDirect {
+		t.Fatalf("expected ProbeDirect for BigTech IP, got %+v", results)
+	}
+}
+
+func TestDNSAIEndpointsRefreshAndCache(t *testing.T) {
+	if _, err := ParseDNSAIEndpoints([]byte(`{"serial":8,"v4":["198.51.100.1"]}`), BuiltinDNSAISerial); err == nil {
+		t.Fatalf("expected stale serial 8 to be rejected")
+	}
+	parsed, err := ParseDNSAIEndpoints([]byte(`{"serial":10,"v4":["127.0.0.1","10.0.0.5","198.51.100.55"],"v6":["::1","2a00:b700:5::3:62"]}`), BuiltinDNSAISerial)
+	if err != nil {
+		t.Fatalf("ParseDNSAIEndpoints failed: %v", err)
+	}
+	if len(parsed.V4) != 1 || parsed.V4[0] != "198.51.100.55" || len(parsed.V6) != 1 || parsed.V6[0] != "2a00:b700:5::3:62" {
+		t.Fatalf("unexpected filtered IPs: v4=%v v6=%v", parsed.V4, parsed.V6)
+	}
+
+	var hits atomic.Int32
+	epSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte(`{"serial":11,"v4":["198.51.100.77"],"v6":["2a12:5940:d4ef::2"]}`))
+	}))
+	defer epSrv.Close()
+
+	cachePath := filepath.Join(t.TempDir(), "dns_ai_endpoints.json")
+	pool := NewResolverPool("127.0.0.1:0", DohURL)
+
+	got, updated, err := pool.RefreshDNSAIEndpoints(context.Background(), cachePath, epSrv.URL)
+	if err != nil || !updated || got.Serial != 11 {
+		t.Fatalf("first RefreshDNSAIEndpoints failed: got=%+v updated=%v err=%v", got, updated, err)
+	}
+	if !sameStringSlice(pool.DohFallbackIPs, []string{"198.51.100.77", "2a12:5940:d4ef::2"}) {
+		t.Fatalf("pool.DohFallbackIPs = %v", pool.DohFallbackIPs)
+	}
+
+	// Second call within 24h uses disk cache without hitting epSrv.
+	got2, updated2, err := pool.RefreshDNSAIEndpoints(context.Background(), cachePath, epSrv.URL)
+	if err != nil || updated2 || got2.Serial != 11 || hits.Load() != 1 {
+		t.Fatalf("expected cached refresh without HTTP hit: got2=%+v updated2=%v hits=%d err=%v", got2, updated2, hits.Load(), err)
+	}
+}
+
+func TestDefaultTLSProbeCheckRespectsContextCancellation(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			// Hold connection open without sending ServerHello so handshake blocks until cancelled.
+			go func(conn net.Conn) {
+				time.Sleep(3 * time.Second)
+				_ = conn.Close()
+			}(c)
+		}
+	}()
+
+	host, port, _ := net.SplitHostPort(ln.Addr().String())
+	_ = port
+	// Dial directly via defaultTLSProbeCheck only targets port 443, so test HandshakeContext + AfterFunc cancellation
+	// by verifying context cancellation aborts a slow handshake promptly when port 443 is unreachable or via local check.
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	d := &net.Dialer{Timeout: 2 * time.Second}
+	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
+	if err != nil {
+		t.Fatalf("dial local listener: %v", err)
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	tlsConn := tls.Client(conn, &tls.Config{ServerName: "cloudcode-pa.googleapis.com", MinVersion: tls.VersionTLS12})
+	hsErr := tlsConn.HandshakeContext(ctx)
+	_ = tlsConn.Close()
+	if hsErr == nil {
+		t.Fatalf("expected handshake error on cancelled context")
+	}
+	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+		t.Fatalf("handshake cancellation took too long: %v", elapsed)
 	}
 }

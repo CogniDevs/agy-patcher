@@ -26,6 +26,7 @@ type EngineEventCode string
 const (
 	EvInstallHeader        EngineEventCode = "install_header"
 	EvInstallNoPatchNeeded EngineEventCode = "install_no_patch_needed"
+	EvInstallDeferred      EngineEventCode = "install_deferred"
 	EvBinaryStart          EngineEventCode = "binary_start"
 	EvBinarySkipped        EngineEventCode = "binary_skipped"
 	EvBinaryPatched        EngineEventCode = "binary_patched"
@@ -87,6 +88,11 @@ type RestoreOptions struct {
 	OnEvent        func(EngineEvent)
 }
 
+var checkUpdaterBusy = func() bool {
+	busy, err := IsUpdaterBusy(AntigravityUpdaterDirs())
+	return err == nil && busy
+}
+
 // ApplyInstalls executes binary, app.asar, JS, and extension patching across deduplicated targets.
 func ApplyInstalls(installs []discovery.Install, onEvent func(EngineEvent)) EngineReport {
 	var report EngineReport
@@ -108,6 +114,11 @@ func ApplyInstalls(installs []discovery.Install, onEvent func(EngineEvent)) Engi
 
 	for _, inst := range installs {
 		emit(EngineEvent{Code: EvInstallHeader, Level: LevelInfo, Install: inst, Path: inst.Path})
+
+		if inst.Type == discovery.TypeDesktop && checkUpdaterBusy() {
+			emit(EngineEvent{Code: EvInstallDeferred, Level: LevelWarn, Install: inst, Path: inst.Path, Err: ErrUpdaterBusy})
+			continue
+		}
 
 		bins := inst.Binaries
 		if len(bins) == 0 && inst.BinaryPath != "" {

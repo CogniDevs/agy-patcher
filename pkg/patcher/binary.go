@@ -27,6 +27,8 @@ const (
 var (
 	ErrNoBackup       = errors.New("backup file not found")
 	ErrNothingToPatch = errors.New("signature not found")
+	ErrImageLocked    = errors.New("binary image is locked by a running process")
+	ErrUpdaterBusy    = errors.New("antigravity updater is currently running")
 )
 
 // PatchOutcome reports whether a target needed and received modifications.
@@ -390,6 +392,9 @@ func sweepBinaryTemps(target string) {
 }
 
 func rewriteBinaryStreaming(path string, rules []byteRule, outCounts *[]int, killOnLock bool) (bool, error) {
+	if !killOnLock && IsImageLocked(path) {
+		return false, fmt.Errorf("%w: %s", ErrImageLocked, path)
+	}
 	sweepBinaryTemps(path)
 	perm := hostenv.FileModeOr(path, 0755)
 	swapHook := func(tmp string) error { return prepareSwappedBinary(tmp, path) }

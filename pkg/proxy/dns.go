@@ -59,7 +59,7 @@ func DefaultDNSProviders() []DNSProviderSpec {
 			Name:        "dns-ai.ru",
 			Kind:        DNSKindDoH,
 			Target:      DohURL,
-			FallbackIPs: []string{"194.87.196.13", "45.151.102.219"},
+			FallbackIPs: []string{"194.87.196.13", "45.15.184.29", "2a00:b700:5::3:62", "2a12:5940:d4ef::2"},
 			Enabled:     true,
 			Source:      DNSSourceCatalog,
 		},
@@ -127,6 +127,13 @@ func FormatDNSProviderInput(sp DNSProviderSpec) string {
 		parts = append(parts, strings.Join(sp.FallbackIPs, ","))
 	}
 	return strings.Join(parts, " | ")
+}
+
+// CleanEndpoint removes RFC 8484 URI templates like {?dns} and dangling query separators.
+func CleanEndpoint(raw string) string {
+	cleaned := strings.ReplaceAll(raw, "{?dns}", "")
+	cleaned = strings.TrimRight(cleaned, "?&")
+	return strings.TrimSpace(cleaned)
 }
 
 // ParseDNSProviderInput parses user input into a validated DoH, DoT, or UDP DNSProviderSpec.
@@ -229,7 +236,8 @@ func ParseDNSProviderInput(raw string) (DNSProviderSpec, error) {
 	}
 
 	if strings.HasPrefix(low, "https://") || strings.Contains(low, "://") {
-		u, err := url.Parse(targetPart)
+		cleanedTarget := CleanEndpoint(targetPart)
+		u, err := url.Parse(cleanedTarget)
 		if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Hostname() == "" {
 			return DNSProviderSpec{}, fmt.Errorf("DoH endpoint must be a valid https:// URL")
 		}
@@ -243,7 +251,7 @@ func ParseDNSProviderInput(raw string) (DNSProviderSpec, error) {
 		return DNSProviderSpec{
 			Name:        name,
 			Kind:        DNSKindDoH,
-			Target:      targetPart,
+			Target:      cleanedTarget,
 			FallbackIPs: fallbacks,
 			Enabled:     true,
 		}, nil
@@ -311,10 +319,12 @@ func normalizeUDPAddr(raw string) (string, error) {
 }
 
 var (
-	// Active DNS-AI IPv4 nodes (185.251.90.181 was retired in endpoints.json serial 7).
+	// Active DNS-AI IPv4 and IPv6 nodes (45.151.102.219 was retired in endpoints.json serial 9).
 	dnsAiFallbackAddrs = []string{
 		"194.87.196.13",
-		"45.151.102.219",
+		"45.15.184.29",
+		"2a00:b700:5::3:62",
+		"2a12:5940:d4ef::2",
 	}
 
 	defaultSecondaryDoHs = []dohProvider(nil)
@@ -423,11 +433,33 @@ func (p *ResolverPool) UpdateDNS(mode string, providers []DNSProviderSpec) {
 	p.mu.Unlock()
 }
 
+// ApplyDNSAIFallbacks updates the bootstrap IP list for dns-ai.ru at runtime and clears stale bench state.
+func (p *ResolverPool) ApplyDNSAIFallbacks(ips []string) {
+	if p == nil || len(ips) == 0 {
+		return
+	}
+	copied := append([]string(nil), ips...)
+
+	p.mu.Lock()
+	p.DohFallbackIPs = copied
+	if p.providersSet {
+		for i := range p.providers {
+			if strings.EqualFold(p.providers[i].Kind, DNSKindDoH) &&
+				strings.EqualFold(CleanEndpoint(p.providers[i].Target), DohURL) {
+				p.providers[i].FallbackIPs = append([]string(nil), copied...)
+			}
+		}
+	}
+	p.benched = make(map[string]time.Time)
+	p.mu.Unlock()
+}
+
 func (p *ResolverPool) snapshotDNSConfig() (string, []DNSProviderSpec) {
 	p.mu.RLock()
 	mode := p.mode
 	custom := p.providersSet
 	provs := append([]DNSProviderSpec(nil), p.providers...)
+	dohFallbacks := append([]string(nil), p.DohFallbackIPs...)
 	p.mu.RUnlock()
 
 	if mode == "" {
@@ -455,7 +487,7 @@ func (p *ResolverPool) snapshotDNSConfig() (string, []DNSProviderSpec) {
 			Name:        name,
 			Kind:        DNSKindDoH,
 			Target:      p.DohURL,
-			FallbackIPs: append([]string(nil), p.DohFallbackIPs...),
+			FallbackIPs: dohFallbacks,
 			Enabled:     true,
 		})
 	}
@@ -487,6 +519,7 @@ func (p *ResolverPool) lookupDoHFallbacks(host string) []string {
 	p.mu.RLock()
 	custom := p.providersSet
 	provs := p.providers
+	dohFallbacks := append([]string(nil), p.DohFallbackIPs...)
 	p.mu.RUnlock()
 
 	if custom {
@@ -501,8 +534,8 @@ func (p *ResolverPool) lookupDoHFallbacks(host string) []string {
 		return nil
 	}
 
-	if pu, err := url.Parse(p.DohURL); err == nil && strings.EqualFold(host, pu.Hostname()) && len(p.DohFallbackIPs) > 0 {
-		return p.DohFallbackIPs
+	if pu, err := url.Parse(p.DohURL); err == nil && strings.EqualFold(host, pu.Hostname()) && len(dohFallbacks) > 0 {
+		return dohFallbacks
 	}
 	for _, sp := range p.SecondaryDoHs {
 		if su, pErr := url.Parse(sp.url); pErr == nil && strings.EqualFold(host, su.Hostname()) && len(sp.fallbackIPs) > 0 {
@@ -777,10 +810,15 @@ func (p *ResolverPool) raceAndCache(hostname string) ([]string, bool, string, er
 				case <-time.After(350 * time.Millisecond):
 				}
 			}
-			chosen = ans.ips
+			if subIPs, ok := filterSubstitutedIPs(ans.ips, refSet); ok {
+				chosen = subIPs
+				substituted = true
+			} else {
+				chosen = ans.ips
+				substituted = false
+			}
 			ttl = ans.ttl
 			winner = sp.displayName()
-			substituted = len(refSet) > 0 && !overlaps(chosen, refSet)
 			break
 		}
 	} else if len(enabled) > 0 {
@@ -860,7 +898,7 @@ func (p *ResolverPool) raceAndCache(hostname string) ([]string, bool, string, er
 			if bestAny == nil || r.priority < bestAny.priority {
 				bestAny = r
 			}
-			if len(refSet) > 0 && !overlaps(r.ans.ips, refSet) {
+			if _, ok := filterSubstitutedIPs(r.ans.ips, refSet); ok {
 				if bestSub == nil || r.priority < bestSub.priority {
 					bestSub = r
 				}
@@ -931,7 +969,11 @@ func mergeSubstitutedResults(results []provResult, refSet map[string]bool, prima
 		return added
 	}
 
-	addIPs(primary.ans.ips)
+	if subIPs, ok := filterSubstitutedIPs(primary.ans.ips, refSet); ok {
+		addIPs(subIPs)
+	} else {
+		addIPs(primary.ans.ips)
+	}
 	names = append(names, primary.provider)
 
 	// Append unique substituted IPs from other providers in priority order for multi-relay failover.
@@ -941,10 +983,11 @@ func mergeSubstitutedResults(results []provResult, refSet map[string]bool, prima
 			if r == primary || r.priority != prio || r.err != nil || len(r.ans.ips) == 0 {
 				continue
 			}
-			if overlaps(r.ans.ips, refSet) {
+			subIPs, ok := filterSubstitutedIPs(r.ans.ips, refSet)
+			if !ok {
 				continue
 			}
-			if addIPs(r.ans.ips) {
+			if addIPs(subIPs) {
 				names = append(names, r.provider)
 				if r.ans.ttl > 0 && (minTTL == 0 || r.ans.ttl < minTTL) {
 					minTTL = r.ans.ttl
@@ -974,8 +1017,10 @@ func hasSubstitutedDoH(results []provResult, maxPrio int, refSet map[string]bool
 		if !r.isDoH {
 			continue
 		}
-		if (maxPrio < 0 || r.priority <= maxPrio) && r.err == nil && len(r.ans.ips) > 0 && !overlaps(r.ans.ips, refSet) {
-			return true
+		if (maxPrio < 0 || r.priority <= maxPrio) && r.err == nil {
+			if _, ok := filterSubstitutedIPs(r.ans.ips, refSet); ok {
+				return true
+			}
 		}
 	}
 	return false
@@ -987,11 +1032,49 @@ func hasSubstitutedAny(results []provResult, maxPrio int, refSet map[string]bool
 	}
 	for i := range results {
 		r := &results[i]
-		if (maxPrio < 0 || r.priority <= maxPrio) && r.err == nil && len(r.ans.ips) > 0 && !overlaps(r.ans.ips, refSet) {
-			return true
+		if (maxPrio < 0 || r.priority <= maxPrio) && r.err == nil {
+			if _, ok := filterSubstitutedIPs(r.ans.ips, refSet); ok {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// IsDirectBigTechIP reports whether ipStr belongs to direct Google or Cloudflare edge ranges
+// (142.*, 172.217.*, 173.194.*, 104.*, 172.64-67.*, 108.162.*), indicating an unproxied answer.
+func IsDirectBigTechIP(ipStr string) bool {
+	ip := net.ParseIP(strings.TrimSpace(ipStr))
+	if ip == nil {
+		return false
+	}
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+	b0, b1 := v4[0], v4[1]
+	return b0 == 142 ||
+		(b0 == 172 && b1 == 217) ||
+		(b0 == 173 && b1 == 194) ||
+		b0 == 104 ||
+		(b0 == 172 && b1 >= 64 && b1 <= 67) ||
+		(b0 == 108 && b1 == 162)
+}
+
+func filterSubstitutedIPs(ips []string, refSet map[string]bool) ([]string, bool) {
+	if len(refSet) == 0 || len(ips) == 0 {
+		return nil, false
+	}
+	var nonDirect []string
+	for _, ip := range ips {
+		if !dpiStubIPs[ip] && !IsDirectBigTechIP(ip) {
+			nonDirect = append(nonDirect, ip)
+		}
+	}
+	if len(nonDirect) == 0 || overlaps(nonDirect, refSet) {
+		return nil, false
+	}
+	return nonDirect, true
 }
 
 func overlaps(ips []string, set map[string]bool) bool {
@@ -1009,7 +1092,7 @@ func (p *ResolverPool) queryDoHEndpoint(ctx context.Context, endpointURL, hostna
 		return dnsAnswer{}, err
 	}
 
-	u, err := url.Parse(endpointURL)
+	u, err := url.Parse(CleanEndpoint(endpointURL))
 	if err != nil {
 		return dnsAnswer{}, fmt.Errorf("invalid DoH URL: %w", err)
 	}
