@@ -889,3 +889,16 @@ func TestJetBrainsNoPatchNeededAndEngineSkip(t *testing.T) {
 		t.Fatalf("expected JetBrains patch skip without errors (hasErr=%v sawNoPatch=%v)", rep.HasErrors, sawNoPatch)
 	}
 }
+
+func TestAttachOrSpawnDaemonDisabledByDefault(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("XDG_RUNTIME_DIR", tmp)
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+	t.Setenv("HOME", tmp)
+
+	cl, snap, err := attachOrSpawnDaemon("1.0.0", "en", false)
+	if err == nil || cl != nil || snap != nil {
+		t.Fatalf("expected no daemon connection or spawn when autoProxy=false, got cl=%v snap=%v err=%v", cl, snap, err)
+	}
+}

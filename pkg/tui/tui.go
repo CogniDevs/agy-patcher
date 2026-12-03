@@ -242,7 +242,7 @@ func RunWithOptions(opts Options) error {
 	m := newModel(opts.Version, lang, opts.InitialPath)
 	m.persistConfig = true
 	m.applyStoredConfig(cfg)
-	m.connectingDaemon = true
+	m.connectingDaemon = opts.AutoStartProxy
 	m.wantProxyPending = opts.AutoStartProxy
 	i18n.SetLanguage(m.lang)
 
@@ -285,17 +285,15 @@ func RunWithOptions(opts Options) error {
 	redraw(true)
 
 	go func(initLang string, autoProxy bool) {
-		cl, snap, dErr := tray.EnsureDaemon(tray.LaunchOptions{
-			Version:    opts.Version,
-			Lang:       initLang,
-			StartProxy: autoProxy,
-		})
+		cl, snap, dErr := attachOrSpawnDaemon(opts.Version, initLang, autoProxy)
 		if dErr != nil || cl == nil {
-			errText := "unavailable"
-			if dErr != nil {
-				errText = dErr.Error()
+			if autoProxy {
+				errText := "unavailable"
+				if dErr != nil {
+					errText = dErr.Error()
+				}
+				m.postEvent(uiMsg{kind: "daemon_failed", text: errText})
 			}
-			m.postEvent(uiMsg{kind: "daemon_failed", text: errText})
 			return
 		}
 		if snap != nil && snap.Lang != initLang {
@@ -379,6 +377,17 @@ func RunWithOptions(opts Options) error {
 		m.stopProxyIfOwned()
 	}
 	return nil
+}
+
+func attachOrSpawnDaemon(version, initLang string, autoProxy bool) (*daemon.Client, *daemon.StateSnapshot, error) {
+	if autoProxy {
+		return tray.EnsureDaemon(tray.LaunchOptions{
+			Version:    version,
+			Lang:       initLang,
+			StartProxy: true,
+		})
+	}
+	return daemon.Connect()
 }
 
 func newModel(version, lang, initialPath string) *model {
