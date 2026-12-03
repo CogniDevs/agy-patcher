@@ -476,7 +476,7 @@ func LaunchInUserSession(app string) error {
 	stem := strings.TrimSuffix(filepath.Base(absApp), filepath.Ext(absApp))
 	script := fmt.Sprintf(`$ErrorActionPreference='Stop'; $n='AG Unlocker Reopen'; `+
 		`$a=New-ScheduledTaskAction -Execute '%s' -WorkingDirectory '%s'; `+
-		`$p=New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited; `+
+		`$p=New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value) -LogonType Interactive -RunLevel Limited; `+
 		`$s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero); `+
 		`Register-ScheduledTask -TaskName $n -Action $a -Principal $p -Settings $s -Description 'Antigravity Unlocker: reopen the app in the user session' -Force | Out-Null; `+
 		`Start-ScheduledTask -TaskName $n; `+

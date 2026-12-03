@@ -26,7 +26,7 @@ const (
 	DefaultDNSAIEndpointsURL = "https://raw.githubusercontent.com/confeden/DNS-AI/main/endpoints.json"
 
 	// BuiltinDNSAISerial is the endpoints.json serial number matching the compiled-in DNS-AI fallback IPs.
-	BuiltinDNSAISerial   = 9
+	BuiltinDNSAISerial   = 10
 	dnsAIRefreshInterval = 24 * time.Hour
 	dnsAICheckInterval   = 1 * time.Hour
 )
@@ -254,17 +254,22 @@ func fetchAndParseCatalog(ctx context.Context, client *http.Client, targetURL st
 	return ParseCatalog(raw)
 }
 
-// IsPublicIP reports whether ip is a globally routable unicast IP (not loopback, private, link-local, multicast, or unspecified).
+// IsPublicIP reports whether ip is a globally routeable unicast IP,
+// rejecting loopback, private, link-local, unspecified, multicast, 0.0.0.0/8, and FakeIP (198.18.0.0/15) ranges.
 func IsPublicIP(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
-	return !ip.IsLoopback() &&
-		!ip.IsPrivate() &&
-		!ip.IsUnspecified() &&
-		!ip.IsMulticast() &&
-		!ip.IsLinkLocalUnicast() &&
-		!ip.IsLinkLocalMulticast()
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		// Reject RFC 2544 benchmarking / TUN FakeIP range (198.18.0.0/15) and 0.0.0.0/8.
+		if v4[0] == 0 || (v4[0] == 198 && (v4[1]&0xfe) == 18) {
+			return false
+		}
+	}
+	return true
 }
 
 // ParseDNSAIEndpoints validates a DNS-AI endpoints.json payload against minSerial and filters for public IPv4/IPv6 addresses.
@@ -622,7 +627,7 @@ func ProbeProviders(ctx context.Context, list []DNSProviderSpec, opts ProbeOptio
 				}
 				refMu.Lock()
 				for _, ip := range ans.ips {
-					if !dpiStubIPs[ip] {
+					if !dpiStubIPs[ip] && IsPublicRouteableIP(ip) {
 						refByHost[h][ip] = true
 					}
 				}
@@ -671,12 +676,12 @@ func ProbeProviders(ctx context.Context, list []DNSProviderSpec, opts ProbeOptio
 				}
 				var cleanIPs []string
 				for _, ip := range ans.ips {
-					if !dpiStubIPs[ip] {
+					if !dpiStubIPs[ip] && IsPublicRouteableIP(ip) {
 						cleanIPs = append(cleanIPs, ip)
 					}
 				}
 				if len(cleanIPs) == 0 {
-					hr.Err = "ISP DPI stub IP"
+					hr.Err = "ISP DPI stub or non-routeable IP"
 					if firstErr == "" {
 						firstErr = hr.Err
 					}

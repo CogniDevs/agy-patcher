@@ -59,7 +59,7 @@ func DefaultDNSProviders() []DNSProviderSpec {
 			Name:        "dns-ai.ru",
 			Kind:        DNSKindDoH,
 			Target:      DohURL,
-			FallbackIPs: []string{"194.87.196.13", "45.15.184.29", "2a00:b700:5::3:62", "2a12:5940:d4ef::2"},
+			FallbackIPs: []string{"45.15.184.29", "46.29.165.153", "2a12:5940:d4ef::2", "2a00:b700:3::1:96"},
 			Enabled:     true,
 			Source:      DNSSourceCatalog,
 		},
@@ -319,12 +319,12 @@ func normalizeUDPAddr(raw string) (string, error) {
 }
 
 var (
-	// Active DNS-AI IPv4 and IPv6 nodes (45.151.102.219 was retired in endpoints.json serial 9).
+	// Active DNS-AI IPv4 and IPv6 nodes (194.87.196.13 and 2a00:b700:5::3:62 were retired in endpoints.json serial 10).
 	dnsAiFallbackAddrs = []string{
-		"194.87.196.13",
 		"45.15.184.29",
-		"2a00:b700:5::3:62",
+		"46.29.165.153",
 		"2a12:5940:d4ef::2",
+		"2a00:b700:3::1:96",
 	}
 
 	defaultSecondaryDoHs = []dohProvider(nil)
@@ -775,7 +775,7 @@ func (p *ResolverPool) raceAndCache(hostname string) ([]string, bool, string, er
 				if ans, err := p.queryUDP(raceCtx, target, hostname); err == nil {
 					mu.Lock()
 					for _, ip := range ans.ips {
-						if !dpiStubIPs[ip] {
+						if !dpiStubIPs[ip] && IsPublicRouteableIP(ip) {
 							refSet[ip] = true
 						}
 					}
@@ -1061,13 +1061,19 @@ func IsDirectBigTechIP(ipStr string) bool {
 		(b0 == 108 && b1 == 162)
 }
 
+// IsPublicRouteableIP reports whether ipStr is a globally routeable unicast IP,
+// rejecting loopback, private, link-local, unspecified, multicast, 0.0.0.0/8, and FakeIP (198.18.0.0/15) ranges.
+func IsPublicRouteableIP(ipStr string) bool {
+	return IsPublicIP(net.ParseIP(strings.TrimSpace(ipStr)))
+}
+
 func filterSubstitutedIPs(ips []string, refSet map[string]bool) ([]string, bool) {
 	if len(refSet) == 0 || len(ips) == 0 {
 		return nil, false
 	}
 	var nonDirect []string
 	for _, ip := range ips {
-		if !dpiStubIPs[ip] && !IsDirectBigTechIP(ip) {
+		if !dpiStubIPs[ip] && IsPublicRouteableIP(ip) && !IsDirectBigTechIP(ip) {
 			nonDirect = append(nonDirect, ip)
 		}
 	}

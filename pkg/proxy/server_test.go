@@ -815,7 +815,7 @@ func TestDefaultDNSProvidersAndCatalogIncludesNewDoHsAndIPv6(t *testing.T) {
 	if !ok {
 		t.Fatalf("missing dns-ai.ru in EmbeddedCatalog")
 	}
-	wantIPs := []string{"194.87.196.13", "45.15.184.29", "2a00:b700:5::3:62", "2a12:5940:d4ef::2"}
+	wantIPs := []string{"45.15.184.29", "46.29.165.153", "2a12:5940:d4ef::2", "2a00:b700:3::1:96"}
 	if !sameStringSlice(dnsAI.FallbackIPs, wantIPs) {
 		t.Fatalf("dns-ai.ru FallbackIPs = %v, want %v", dnsAI.FallbackIPs, wantIPs)
 	}
@@ -863,6 +863,25 @@ func TestCleanEndpointAndBigTechFiltering(t *testing.T) {
 		t.Fatalf("unexpected IsDirectBigTechIP match for non-BigTech IP")
 	}
 
+	for _, badIP := range []string{"198.18.0.1", "198.19.255.254", "0.0.0.1", "127.65.71.1", "10.0.0.1", "192.168.1.1", "169.254.1.1", "::1", "fc00::1"} {
+		if IsPublicRouteableIP(badIP) {
+			t.Fatalf("expected IsPublicRouteableIP(%q) = false", badIP)
+		}
+		if IsPublicIP(net.ParseIP(badIP)) {
+			t.Fatalf("expected IsPublicIP(%q) = false", badIP)
+		}
+	}
+	for _, goodIP := range []string{"45.15.184.29", "46.29.165.153", "2a12:5940:d4ef::2"} {
+		if !IsPublicRouteableIP(goodIP) {
+			t.Fatalf("expected IsPublicRouteableIP(%q) = true", goodIP)
+		}
+	}
+	refSet := map[string]bool{"142.250.150.95": true}
+	subIPs, ok := filterSubstitutedIPs([]string{"198.18.0.15", "127.65.71.1", "8.6.112.0", "142.250.150.95", "45.15.184.29"}, refSet)
+	if !ok || len(subIPs) != 1 || subIPs[0] != "45.15.184.29" {
+		t.Fatalf("filterSubstitutedIPs = (%v, %v), want ([45.15.184.29], true)", subIPs, ok)
+	}
+
 	// ProbeProviders must classify a resolver returning only BigTech IPs (different from reference) as ProbeDirect.
 	refPC, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
@@ -896,11 +915,29 @@ func TestCleanEndpointAndBigTechFiltering(t *testing.T) {
 	if len(results) != 1 || results[0].Status != ProbeDirect {
 		t.Fatalf("expected ProbeDirect for BigTech IP, got %+v", results)
 	}
+
+	// ProbeProviders must reject FakeIP-only answers (198.18.0.0/15) as ProbeErr instead of ProbeDirect.
+	fakeIPDoH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q, _ := base64.RawURLEncoding.DecodeString(r.URL.Query().Get("dns"))
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(buildTestDNSResponse(q, [4]byte{198, 18, 0, 15}))
+	}))
+	defer fakeIPDoH.Close()
+
+	fakeResults := ProbeProviders(context.Background(), []DNSProviderSpec{
+		{Name: "FakeIP", Kind: DNSKindDoH, Target: fakeIPDoH.URL + "{?dns}", Enabled: true},
+	}, ProbeOptions{
+		Hosts:          []string{"cloudcode-pa.googleapis.com"},
+		ReferenceAddrs: []string{refPC.LocalAddr().String()},
+	})
+	if len(fakeResults) != 1 || fakeResults[0].Status != ProbeErr {
+		t.Fatalf("expected ProbeErr for FakeIP-only answer, got %+v", fakeResults)
+	}
 }
 
 func TestDNSAIEndpointsRefreshAndCache(t *testing.T) {
-	if _, err := ParseDNSAIEndpoints([]byte(`{"serial":8,"v4":["198.51.100.1"]}`), BuiltinDNSAISerial); err == nil {
-		t.Fatalf("expected stale serial 8 to be rejected")
+	if _, err := ParseDNSAIEndpoints([]byte(`{"serial":9,"v4":["198.51.100.1"]}`), BuiltinDNSAISerial); err == nil {
+		t.Fatalf("expected stale serial 9 to be rejected")
 	}
 	parsed, err := ParseDNSAIEndpoints([]byte(`{"serial":10,"v4":["127.0.0.1","10.0.0.5","198.51.100.55"],"v6":["::1","2a00:b700:5::3:62"]}`), BuiltinDNSAISerial)
 	if err != nil {
