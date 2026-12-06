@@ -6,8 +6,6 @@ import (
 	"sync"
 
 	"agy-patcher/internal/hostenv"
-	"agy-patcher/pkg/autostart"
-	"agy-patcher/pkg/daemon"
 	"agy-patcher/pkg/discovery"
 	"agy-patcher/pkg/env"
 	"agy-patcher/pkg/patcher"
@@ -73,14 +71,11 @@ type FileResult struct {
 
 // Report describes all actions performed by CleanInstalls and DeactivateAll.
 type Report struct {
-	Files            []FileResult
-	EnvRemoved       bool
-	EnvErr           error
-	AutostartRemoved bool
-	AutostartErr     error
-	DaemonStopped    bool
-	KilledOrphans    int
-	KilledProcesses  int
+	Files           []FileResult
+	EnvRemoved      bool
+	EnvErr          error
+	KilledOrphans   int
+	KilledProcesses int
 }
 
 // Err returns an aggregated error if any cleanup step failed.
@@ -93,9 +88,6 @@ func (r Report) Err() error {
 	}
 	if r.EnvErr != nil {
 		errs = append(errs, r.EnvErr)
-	}
-	if r.AutostartErr != nil {
-		errs = append(errs, r.AutostartErr)
 	}
 	return errors.Join(errs...)
 }
@@ -150,8 +142,7 @@ func CleanInstalls(installs []discovery.Install) Report {
 
 // DeactivateAll executes a full one-click system deactivation: closes running Antigravity processes,
 // sweeps orphaned Sidecar SDK helpers, and executes independent rollback stages in parallel:
-// restores client binaries and RU bundles, clears bypass proxy variables, stops the daemon,
-// and removes autostart tasks.
+// restores client binaries and RU bundles, and clears bypass proxy variables.
 func DeactivateAll(installs []discovery.Install) Report {
 	var report Report
 
@@ -211,29 +202,6 @@ func DeactivateAll(installs []discovery.Install) Report {
 			mu.Lock()
 			report.EnvRemoved = true
 			mu.Unlock()
-		}
-	}()
-
-	// Stage 2C (parallel): Stop background daemon and remove autostart tasks
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		if cl, _, err := daemon.Connect(); err == nil {
-			_ = cl.Shutdown()
-			mu.Lock()
-			report.DaemonStopped = true
-			mu.Unlock()
-		}
-		if en, _ := autostart.IsEnabled(); en {
-			if err := autostart.Disable(); err != nil {
-				mu.Lock()
-				report.AutostartErr = err
-				mu.Unlock()
-			} else {
-				mu.Lock()
-				report.AutostartRemoved = true
-				mu.Unlock()
-			}
 		}
 	}()
 

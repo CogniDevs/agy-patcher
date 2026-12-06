@@ -6,7 +6,6 @@ import (
 	"unicode/utf8"
 
 	"agy-patcher/pkg/env"
-	"agy-patcher/pkg/proxy"
 )
 
 const (
@@ -273,10 +272,6 @@ func formatLogTag(level logLevel) string {
 		return fgYellow + "[WARN] " + ansiReset
 	case logErr:
 		return fgRed + "[ERR]  " + ansiReset
-	case logProxy:
-		return fgCyan + "[PROXY]" + ansiReset
-	case logDNS:
-		return fgAccent + "[DNS]  " + ansiReset
 	default:
 		return fgMuted + "[INFO] " + ansiReset
 	}
@@ -399,17 +394,8 @@ func renderHeader(m *model, w int) string {
 		left += fmt.Sprintf("  %s%s %s%s", fgYellow, spin, m.busy, ansiReset)
 	}
 
-	var proxyBadge string
-	if m.proxyOwned {
-		proxyBadge = fmt.Sprintf("%s%s ● PROXY %s %s", bgBadge, fgGreen+ansiBold, m.proxyAddr, ansiReset)
-	} else if m.externalProxy != "" {
-		proxyBadge = fmt.Sprintf("%s%s ● EXT %s %s", bgBadge, fgCyan+ansiBold, m.externalProxy, ansiReset)
-	} else {
-		proxyBadge = fmt.Sprintf("%s%s ○ PROXY OFF %s", bgBadge, fgMuted, ansiReset)
-	}
-
 	langBadge := fmt.Sprintf("%s%s [%s] %s", bgBadge, fgAccent+ansiBold, strings.ToUpper(m.lang), ansiReset)
-	right := proxyBadge + " " + langBadge + " "
+	right := langBadge + " "
 
 	lCols := visibleLen(left)
 	rCols := visibleLen(right)
@@ -507,15 +493,6 @@ func (m *model) renderDetail(headerLines []string, items []detailItem, maxW, max
 			if it.installIdx >= 0 && it.installIdx < len(m.installs) {
 				lines = append(lines, m.renderInstallEntry(m.installs[it.installIdx], focused, maxW)...)
 			}
-		case detailDNS:
-			if it.dnsIdx >= 0 && it.dnsIdx < len(m.dnsProviders) {
-				sp := m.dnsProviders[it.dnsIdx]
-				var probe *proxy.DNSProbeResult
-				if res, ok := m.dnsProbes[proxy.ProviderSyncKey(sp)]; ok {
-					probe = &res
-				}
-				lines = append(lines, renderDNSEntry(it.dnsIdx, sp, probe, focused, maxW)...)
-			}
 		default:
 			rowItem := actionItem{
 				key:   it.key,
@@ -556,109 +533,6 @@ func (m *model) renderDetail(headerLines []string, items []detailItem, maxW, max
 		lines = lines[start : start+maxRows]
 	}
 	return lines
-}
-
-func renderDNSEntry(idx int, sp proxy.DNSProviderSpec, probe *proxy.DNSProbeResult, focused bool, maxW int) []string {
-	checkBox := "[ ]"
-	checkCol := fgMuted
-	if sp.Enabled {
-		checkBox = "[✓]"
-		checkCol = fgGreen
-	}
-	kindLabel := "DoH"
-	kindCol := fgCyan
-	switch strings.ToLower(sp.Kind) {
-	case proxy.DNSKindUDP:
-		kindLabel = "UDP"
-		kindCol = fgYellow
-	case proxy.DNSKindDoT:
-		kindLabel = "DoT"
-		kindCol = fgAccent
-	}
-
-	probeCol := ""
-	probeText := ""
-	if probe != nil {
-		switch probe.Status {
-		case proxy.ProbeSub:
-			probeCol = fgGreen
-			probeText = fmt.Sprintf("✓%dms", probe.LatencyMs)
-		case proxy.ProbeDirect:
-			probeCol = fgYellow
-			probeText = fmt.Sprintf("○dir %dms", probe.LatencyMs)
-		case proxy.ProbeTLSErr:
-			probeCol = fgRed
-			probeText = "✗tls"
-		case proxy.ProbeErr:
-			probeCol = fgRed
-			probeText = "✗err"
-		}
-	}
-
-	prefix := fmt.Sprintf("%d. %s [%s] ", idx+1, sp.Name, kindLabel)
-	extraCols := 0
-	if sp.Source == proxy.DNSSourceUser {
-		extraCols += 7
-	}
-	if probeText != "" {
-		extraCols += visibleLen(probeText) + 1
-	}
-	availTarget := maxW - 9 - visibleLen(prefix) - extraCols
-	if availTarget < 12 {
-		availTarget = 12
-	}
-	targetDisp := truncateMiddle(sp.Target, availTarget)
-
-	var mainLine string
-	if focused {
-		userSeg := ""
-		if sp.Source == proxy.DNSSourceUser {
-			userSeg = fmt.Sprintf(" %s[user]", fgAccent)
-		}
-		probeSeg := ""
-		if probeText != "" {
-			probeSeg = fmt.Sprintf(" %s%s", probeCol, probeText)
-		}
-		raw := fmt.Sprintf("%s%s▸ %s%s %s%d. %s%s %s[%s]%s%s%s — %s",
-			bgSelect, fgAccent+ansiBold, checkCol, checkBox,
-			ansiBold+fgPrimary, idx+1, sp.Name, bgSelect,
-			kindCol, kindLabel, userSeg, probeSeg, bgSelect+fgMuted, targetDisp)
-		vis := visibleLen(raw)
-		if maxW > 0 {
-			if vis > maxW {
-				raw = truncateANSI(raw, maxW)
-				raw = strings.TrimSuffix(raw, ansiReset)
-			} else if vis < maxW {
-				raw += strings.Repeat(" ", maxW-vis)
-			}
-		}
-		mainLine = raw + ansiReset
-	} else {
-		nameCol := ansiBold + fgPrimary
-		if !sp.Enabled {
-			nameCol = fgMuted
-		}
-		userSeg := ""
-		if sp.Source == proxy.DNSSourceUser {
-			userSeg = fmt.Sprintf(" %s[user]%s", fgAccent, ansiReset)
-		}
-		probeSeg := ""
-		if probeText != "" {
-			probeSeg = fmt.Sprintf(" %s%s%s", probeCol, probeText, ansiReset)
-		}
-		mainLine = fmt.Sprintf("  %s%s%s %s%d. %s%s %s[%s]%s%s%s %s— %s%s",
-			checkCol, checkBox, ansiReset,
-			nameCol, idx+1, sp.Name, ansiReset,
-			kindCol, kindLabel, ansiReset, userSeg, probeSeg,
-			fgMuted, targetDisp, ansiReset)
-	}
-
-	out := []string{mainLine}
-	if len(sp.FallbackIPs) > 0 {
-		subLine := fmt.Sprintf("      %ssub: %s%s", fgMuted, strings.Join(sp.FallbackIPs, ", "), ansiReset)
-		out = append(out, truncateANSI(subLine, maxW))
-	}
-	return out
 }
 
 func (m *model) renderInstallEntry(iv installView, focused bool, maxW int) []string {
@@ -780,39 +654,14 @@ func (m *model) renderTelemetry(maxW int) []string {
 		proxyEnvVal = fgGreen + proxyEnvVal + ansiReset
 	}
 
-	routeStr := fgMuted + m.t("tui_state_stopped") + ansiReset
-	if m.proxyOwned {
-		srcTag := m.t("tui_src_embedded")
-		if m.daemonClient != nil {
-			srcTag = m.t("tui_src_daemon")
-		}
-		routeStr = fmt.Sprintf("%s● %s%s  %s(%s)%s", fgGreen, m.proxyAddr, ansiReset, fgMuted, srcTag, ansiReset)
-	} else if m.externalProxy != "" {
-		routeStr = fmt.Sprintf("%s● %s%s  %s(%s)%s", fgCyan, m.externalProxy, ansiReset, fgMuted, m.t("tui_src_system_proxy"), ansiReset)
-	} else if m.proxyNote != "" {
-		routeStr = fgYellow + m.proxyNote + ansiReset
-	}
-
-	var statsLine string
-	if m.proxyOwned {
-		st := m.proxyStats
-		if m.proxyServer != nil {
-			st = m.proxyServer.Stats()
-		}
-		statsLine = fmt.Sprintf("%s%s:%s %d  %s%s:%s %d  %s%s:%s %d",
-			fgMuted, m.t("tui_stat_active"), ansiReset+fgCyan, st.Active,
-			fgMuted, m.t("tui_stat_total"), ansiReset+fgPrimary, st.Total,
-			fgMuted, m.t("tui_stat_gate"), ansiReset+fgGreen, st.Gate) + ansiReset
-	} else {
-		statsLine = fgMuted + m.t("tui_gates_list") + ansiReset
-	}
-
-	return []string{
+	lines := []string{
 		fmt.Sprintf("%s%s:%s %s", fgMuted, env.ProxyVar, ansiReset, truncateANSI(proxyEnvVal, maxW-13)),
-		fmt.Sprintf("%s%s:%s %s", fgMuted, m.t("tui_label_proxy"), ansiReset, routeStr),
-		statsLine,
-		truncateANSI(fgMuted+m.t("tui_label_os")+m.osLabel+"  •  "+m.formatDNSSummary()+ansiReset, maxW),
 	}
+	if m.externalProxy != "" {
+		lines = append(lines, fmt.Sprintf("%s%s:%s %s● %s%s", fgMuted, m.t("tui_label_proxy"), ansiReset, fgCyan, m.externalProxy, ansiReset))
+	}
+	lines = append(lines, truncateANSI(fgMuted+m.t("tui_label_os")+m.osLabel+ansiReset, maxW))
+	return lines
 }
 
 func (m *model) renderLogs(maxW, maxRows int) []string {
@@ -891,8 +740,6 @@ func (m *model) renderFooter() string {
 				return fgMuted + m.t("tui_footer_detail_linux_install") + ansiReset
 			}
 			return fgMuted + m.t("tui_footer_detail_patch") + ansiReset
-		case sectionDNS:
-			return fgMuted + m.t("tui_footer_detail_dns") + ansiReset
 		default:
 			return fgMuted + m.t("tui_footer_detail_other") + ansiReset
 		}

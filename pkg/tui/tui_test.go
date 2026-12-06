@@ -13,11 +13,9 @@ import (
 	"time"
 
 	"agy-patcher/pkg/config"
-	"agy-patcher/pkg/daemon"
 	"agy-patcher/pkg/discovery"
 	"agy-patcher/pkg/linuxinstall"
 	"agy-patcher/pkg/patcher"
-	"agy-patcher/pkg/proxy"
 )
 
 func TestANSIHelpers(t *testing.T) {
@@ -203,8 +201,6 @@ func TestTUIPersistsLangAndSelections(t *testing.T) {
 func TestSaveLogsToFileAndLabelRename(t *testing.T) {
 	outDir := t.TempDir()
 	m := newModel("1.0.0", "ru", "")
-	m.proxyOwned = true
-	m.proxyAddr = "127.0.0.1:38451"
 	m.proxyEnv = "http://127.0.0.1:38451"
 	m.addLog(logOK, "Диагностическое событие")
 
@@ -223,7 +219,7 @@ func TestSaveLogsToFileAndLabelRename(t *testing.T) {
 		t.Fatalf("ReadFile saved log failed: %v", err)
 	}
 	text := string(saved)
-	if !strings.Contains(text, "[PROXY & ENV]") || !strings.Contains(text, "127.0.0.1:38451") || !strings.Contains(text, "Диагностическое событие") {
+	if !strings.Contains(text, "[ENV]") || !strings.Contains(text, "127.0.0.1:38451") || !strings.Contains(text, "Диагностическое событие") {
 		t.Fatalf("unexpected diagnostic log content:\n%s", text)
 	}
 }
@@ -248,7 +244,7 @@ func stripANSITest(s string) string {
 	return out.String()
 }
 
-func TestTUIDaemonSnapshotAndRUPackBadges(t *testing.T) {
+func TestTUIRUPackBadges(t *testing.T) {
 	m := newModel("1.0.0", "ru", "")
 	inst := discovery.Install{Path: `C:\ag\desktop`, Type: discovery.TypeDesktop, Label: "Antigravity Desktop", AsarPath: `C:\ag\desktop\resources\app.asar`}
 	m.handleMsg(uiMsg{
@@ -257,19 +253,10 @@ func TestTUIDaemonSnapshotAndRUPackBadges(t *testing.T) {
 			{install: inst, installKey: installSelectKey(inst), targetsLine: "language_server.exe", ruApplicable: true, ruInstalled: true, ruVersion: "2.31.0"},
 		},
 	})
-	m.applyDaemonSnapshot(&daemon.StateSnapshot{
-		ProxyOwned:  true,
-		ProxyAddr:   "127.0.0.1:38451",
-		AutostartOn: true,
-		Logs: []daemon.LogEntry{
-			{Seq: 1, TS: "12:00:00", Level: "dns", Msg: "aicode.googleapis.com -> 1.2.3.4"},
-		},
-		NextSeq: 1,
-	})
 
 	frame := stripANSITest(renderFrame(m, 120, 34))
-	if !strings.Contains(frame, "ru:✓") || !strings.Contains(frame, "● 2.31.0") || !strings.Contains(frame, "127.0.0.1:38451") || !strings.Contains(frame, "aicode.googleapis.com") {
-		t.Fatalf("expected Desktop RU badge and daemon snapshot in rendered frame:\n%s", frame)
+	if !strings.Contains(frame, "ru:✓") || !strings.Contains(frame, "● 2.31.0") {
+		t.Fatalf("expected Desktop RU badge in rendered frame:\n%s", frame)
 	}
 }
 
@@ -371,99 +358,6 @@ func TestContextualSectionsAndCustomPathRemoval(t *testing.T) {
 	m.handleKey(KeyEvent{Kind: KeyEnter})
 	if m.lang != "en" {
 		t.Fatalf("expected lang 'en' selected from Language section, got %q", m.lang)
-	}
-}
-
-func TestTUIDNSSectionCustomizeReorderAndPersist(t *testing.T) {
-	tmp := t.TempDir()
-	t.Setenv("LOCALAPPDATA", tmp)
-	t.Setenv("XDG_CONFIG_HOME", tmp)
-	t.Setenv("HOME", tmp)
-
-	m := newModel("1.0.0", "en", "")
-	m.persistConfig = true
-
-	// Hotkey 'd' jumps straight into DNS settings section.
-	m.handleKey(KeyEvent{Kind: KeyRune, Rune: 'd'})
-	if m.sectionIdx != sectionDNS || m.focus != focusDetail {
-		t.Fatalf("expected sectionDNS + focusDetail on 'd', got sec=%v focus=%v", m.sectionIdx, m.focus)
-	}
-
-	frame := stripANSITest(renderFrame(m, 120, 32))
-	if !strings.Contains(frame, "DNS Settings") || !strings.Contains(frame, "dns-ai.ru") {
-		t.Fatalf("expected DNS settings list in frame:\n%s", frame)
-	}
-
-	firstDNS := m.firstDetailIdxOfKind(detailDNS)
-	m.detailIdx = firstDNS
-	firstName := m.dnsProviders[0].Name
-	secondName := m.dnsProviders[1].Name
-
-	// Enter toggles enabled state.
-	m.handleKey(KeyEvent{Kind: KeyEnter})
-	if m.dnsProviders[0].Enabled {
-		t.Fatalf("expected Enter to disable first DNS provider")
-	}
-	m.handleKey(KeyEvent{Kind: KeyEnter})
-	if !m.dnsProviders[0].Enabled {
-		t.Fatalf("expected second Enter to re-enable first DNS provider")
-	}
-
-	// ']' reorders #1 -> #2 cleanly.
-	m.handleKey(KeyEvent{Kind: KeyRune, Rune: ']'})
-	if m.dnsProviders[0].Name != secondName || m.dnsProviders[1].Name != firstName {
-		t.Fatalf("expected reorder swap %q <-> %q, got %q, %q", firstName, secondName, m.dnsProviders[0].Name, m.dnsProviders[1].Name)
-	}
-	if m.detailIdx != firstDNS+1 {
-		t.Fatalf("expected cursor to follow moved DNS entry to %d, got %d", firstDNS+1, m.detailIdx)
-	}
-
-	// Space opens prefilled edit-dns modal, Del clears, type new UDP entry and Enter saves.
-	m.handleKey(KeyEvent{Kind: KeyRune, Rune: ' '})
-	if !m.inputMode || m.inputKind != inputEditDNS {
-		t.Fatalf("expected inputEditDNS on Space, got mode=%v kind=%q", m.inputMode, m.inputKind)
-	}
-	m.handleKey(KeyEvent{Kind: KeyDelete})
-	for _, r := range "Quad9 | 9.9.9.9:53" {
-		m.handleKey(KeyEvent{Kind: KeyRune, Rune: r})
-	}
-	m.handleKey(KeyEvent{Kind: KeyEnter})
-	if m.dnsProviders[1].Name != "Quad9" || m.dnsProviders[1].Kind != proxy.DNSKindUDP || m.dnsProviders[1].Target != "9.9.9.9:53" {
-		t.Fatalf("expected updated Quad9 UDP entry, got %+v", m.dnsProviders[1])
-	}
-
-	// '+' adds a custom DoH provider.
-	origCount := len(m.dnsProviders)
-	m.handleKey(KeyEvent{Kind: KeyRune, Rune: '+'})
-	if !m.inputMode || m.inputKind != inputAddDNS {
-		t.Fatalf("expected inputAddDNS on '+'")
-	}
-	for _, r := range "https://custom.doh.test/dns-query" {
-		m.handleKey(KeyEvent{Kind: KeyRune, Rune: r})
-	}
-	m.handleKey(KeyEvent{Kind: KeyEnter})
-	if len(m.dnsProviders) != origCount+1 || m.dnsProviders[origCount].Kind != proxy.DNSKindDoH {
-		t.Fatalf("expected custom DoH added, got %+v", m.dnsProviders)
-	}
-
-	// 'm' toggles DNS mode to strict and persists to config.json.
-	m.handleKey(KeyEvent{Kind: KeyRune, Rune: 'm'})
-	if m.dnsMode != proxy.DNSModeStrict {
-		t.Fatalf("expected DNSModeStrict after 'm', got %q", m.dnsMode)
-	}
-	cfg := config.Load()
-	if cfg.DNSMode != proxy.DNSModeStrict || !cfg.DNSCustomized || len(cfg.DNSProviders) != origCount+1 {
-		t.Fatalf("unexpected persisted DNS config: %+v", cfg)
-	}
-
-	// Del deletes selected DNS provider and reset restores defaults.
-	m.handleKey(KeyEvent{Kind: KeyDelete})
-	if len(m.dnsProviders) != origCount {
-		t.Fatalf("expected deleted DNS entry, got len=%d", len(m.dnsProviders))
-	}
-	m.executeAction("dns-reset")
-	if m.dnsMode != proxy.DNSModeAuto || len(m.dnsProviders) != len(proxy.DefaultDNSProviders()) {
-		t.Fatalf("expected reset to defaults, got mode=%q len=%d", m.dnsMode, len(m.dnsProviders))
 	}
 }
 
@@ -642,158 +536,6 @@ func TestTUILinuxInstallerWizardAndOptions(t *testing.T) {
 	}
 }
 
-func TestTUIDNSProbeBadgesAndCatalogSync(t *testing.T) {
-	tmp := t.TempDir()
-	t.Setenv("LOCALAPPDATA", tmp)
-	t.Setenv("XDG_CONFIG_HOME", tmp)
-	t.Setenv("HOME", tmp)
-
-	m := newModel("1.0.0", "en", "")
-	m.persistConfig = true
-	m.handleKey(KeyEvent{Kind: KeyRune, Rune: 'd'})
-
-	// Verify V/U action buttons exist in DNS detail items.
-	_, _, items := m.detailItems()
-	hasCheck, hasSync := false, false
-	for _, it := range items {
-		switch it.id {
-		case "dns-check":
-			hasCheck = true
-		case "dns-sync":
-			hasSync = true
-		}
-	}
-	if !hasCheck || !hasSync {
-		t.Fatalf("expected dns-check and dns-sync buttons in sectionDNS (check=%v sync=%v)", hasCheck, hasSync)
-	}
-
-	// Find a DoT provider from the embedded catalog (e.g. w.quic.best DoT) and ensure we have at least 4 providers.
-	if len(m.dnsProviders) < 4 {
-		t.Fatalf("expected at least 4 catalog providers, got %d", len(m.dnsProviders))
-	}
-
-	// Add a custom user DNS server via '+' so we can verify separation from catalog sync & quarantine.
-	m.handleKey(KeyEvent{Kind: KeyRune, Rune: '+'})
-	for _, r := range "MyUser | tls://user.custom.test" {
-		m.handleKey(KeyEvent{Kind: KeyRune, Rune: r})
-	}
-	m.handleKey(KeyEvent{Kind: KeyEnter})
-	userIdx := len(m.dnsProviders) - 1
-	if m.dnsProviders[userIdx].Source != proxy.DNSSourceUser {
-		t.Fatalf("expected added DNS entry to carry DNSSourceUser, got %+v", m.dnsProviders[userIdx])
-	}
-
-	firstDNS := m.firstDetailIdxOfKind(detailDNS)
-	m.detailIdx = firstDNS
-	failingCatKey := proxy.ProviderSyncKey(m.dnsProviders[2])
-
-	probes := []proxy.DNSProbeResult{
-		{
-			Key:       proxy.ProviderSyncKey(m.dnsProviders[0]),
-			Name:      m.dnsProviders[0].Name,
-			Kind:      m.dnsProviders[0].Kind,
-			Target:    m.dnsProviders[0].Target,
-			Status:    proxy.ProbeSub,
-			LatencyMs: 24,
-			Summary:   "gemini.google.com -> 194.87.196.13",
-		},
-		{
-			Key:       proxy.ProviderSyncKey(m.dnsProviders[1]),
-			Name:      m.dnsProviders[1].Name,
-			Kind:      m.dnsProviders[1].Kind,
-			Target:    m.dnsProviders[1].Target,
-			Status:    proxy.ProbeDirect,
-			LatencyMs: 18,
-		},
-		{
-			Key:       failingCatKey,
-			Name:      m.dnsProviders[2].Name,
-			Kind:      m.dnsProviders[2].Kind,
-			Target:    m.dnsProviders[2].Target,
-			Status:    proxy.ProbeTLSErr,
-			LatencyMs: 55,
-			Summary:   "bad cert",
-		},
-		{
-			Key:       proxy.ProviderSyncKey(m.dnsProviders[userIdx]),
-			Name:      m.dnsProviders[userIdx].Name,
-			Kind:      m.dnsProviders[userIdx].Kind,
-			Target:    m.dnsProviders[userIdx].Target,
-			Status:    proxy.ProbeErr,
-			LatencyMs: 120,
-			Summary:   "i/o timeout",
-		},
-	}
-
-	origCount := len(m.dnsProviders)
-	m.busy = m.t("tui_busy_dns_check")
-	m.handleMsg(uiMsg{kind: "dns_probe_done", dnsProbes: probes})
-	if m.busy != "" {
-		t.Fatalf("expected busy cleared after dns_probe_done, got %q", m.busy)
-	}
-	// Failing catalog entry must be quarantined until [U] sync, while user entry stays visible.
-	if len(m.dnsProviders) != origCount-1 || len(m.hiddenDNSKeys) != 1 || m.hiddenDNSKeys[0] != failingCatKey {
-		t.Fatalf("expected 1 catalog DNS quarantined, got len=%d hidden=%v", len(m.dnsProviders), m.hiddenDNSKeys)
-	}
-	cfgAfterProbe := config.Load()
-	if len(cfgAfterProbe.HiddenDNSKeys) != 1 || len(cfgAfterProbe.UserDNSProviders) != 1 || cfgAfterProbe.UserDNSProviders[0].Target != "tls://user.custom.test" {
-		t.Fatalf("expected separated UserDNSProviders and HiddenDNSKeys persisted: %+v", cfgAfterProbe)
-	}
-
-	// Focused DNS line must not drop background selection highlight with an embedded reset before its end.
-	focusedRow := renderDNSEntry(0, m.dnsProviders[0], &probes[0], true, 60)[0]
-	if !strings.HasPrefix(focusedRow, bgSelect) || !strings.HasSuffix(focusedRow, ansiReset) {
-		t.Fatalf("expected focused DNS row to start with bgSelect and end with ansiReset: %q", focusedRow)
-	}
-	if strings.Contains(strings.TrimSuffix(focusedRow, ansiReset), ansiReset) {
-		t.Fatalf("focused DNS row contains mid-line reset breaking bgSelect: %q", focusedRow)
-	}
-
-	rawFrame := renderFrame(m, 140, 44)
-	plainFrame := stripANSITest(rawFrame)
-	for _, want := range []string{"[DoT]", "[user]", "✓24ms", "○dir 18ms", "✗err", "+1 hidden", "1 of 4 servers actively substitute"} {
-		if !strings.Contains(plainFrame, want) {
-			t.Fatalf("expected %q in rendered DNS frame:\n%s", want, plainFrame)
-		}
-	}
-
-	// Applying dns_sync_done un-quarantines catalog entries, prunes retired ones, and keeps user entry + disabled preference intact.
-	m.dnsProviders[0].Enabled = false
-	synced, stats := proxy.SyncCatalogProviders(m.dnsProviders, nil, []proxy.DNSProviderSpec{
-		{Name: m.dnsProviders[0].Name, Kind: m.dnsProviders[0].Kind, Target: m.dnsProviders[0].Target, Enabled: true, Source: proxy.DNSSourceCatalog},
-		{Name: "restored-cat", Kind: proxy.DNSKindDoH, Target: "https://restored.cat/dns-query", Enabled: false, Source: proxy.DNSSourceCatalog},
-		{Name: "community-dot.test", Kind: proxy.DNSKindDoT, Target: "tls://community-dot.test", Enabled: false, Source: proxy.DNSSourceCatalog},
-	})
-	if stats.Removed == 0 || stats.Added < 2 {
-		t.Fatalf("expected retired catalog entries removed and new/restored added, got %+v", stats)
-	}
-	m.handleMsg(uiMsg{kind: "dns_sync_done", dnsMerged: synced})
-	if len(m.hiddenDNSKeys) != 0 {
-		t.Fatalf("expected quarantine cleared on dns_sync_done, got %v", m.hiddenDNSKeys)
-	}
-	if m.dnsProviders[0].Enabled {
-		t.Fatalf("expected dns_sync_done to preserve user disabled flag on %q", m.dnsProviders[0].Name)
-	}
-	foundUser, foundNew := false, false
-	for _, sp := range m.dnsProviders {
-		if sp.Target == "tls://user.custom.test" && sp.Source == proxy.DNSSourceUser {
-			foundUser = true
-		}
-		if sp.Target == "tls://community-dot.test" {
-			foundNew = true
-		}
-	}
-	if !foundUser || !foundNew {
-		t.Fatalf("expected user entry preserved (%v) and new catalog entry merged (%v): %+v", foundUser, foundNew, m.dnsProviders)
-	}
-
-	// Resetting DNS defaults clears stale probe cache & quarantine.
-	m.resetDNSDefaults()
-	if len(m.dnsProbes) != 0 || len(m.hiddenDNSKeys) != 0 {
-		t.Fatalf("expected resetDNSDefaults to clear probe cache and quarantine, got probes=%d hidden=%d", len(m.dnsProbes), len(m.hiddenDNSKeys))
-	}
-}
-
 func TestSaveLogsDebounceAndToast(t *testing.T) {
 	outDir := t.TempDir()
 	now := time.Date(2026, 11, 12, 23, 0, 0, 0, time.UTC)
@@ -887,18 +629,5 @@ func TestJetBrainsNoPatchNeededAndEngineSkip(t *testing.T) {
 	})
 	if rep.HasErrors || !sawNoPatch {
 		t.Fatalf("expected JetBrains patch skip without errors (hasErr=%v sawNoPatch=%v)", rep.HasErrors, sawNoPatch)
-	}
-}
-
-func TestAttachOrSpawnDaemonDisabledByDefault(t *testing.T) {
-	tmp := t.TempDir()
-	t.Setenv("LOCALAPPDATA", tmp)
-	t.Setenv("XDG_RUNTIME_DIR", tmp)
-	t.Setenv("XDG_CONFIG_HOME", tmp)
-	t.Setenv("HOME", tmp)
-
-	cl, snap, err := attachOrSpawnDaemon("1.0.0", "en", false)
-	if err == nil || cl != nil || snap != nil {
-		t.Fatalf("expected no daemon connection or spawn when autoProxy=false, got cl=%v snap=%v err=%v", cl, snap, err)
 	}
 }

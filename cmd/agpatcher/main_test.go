@@ -18,18 +18,8 @@ func TestParseArgs(t *testing.T) {
 	}
 
 	optsTUI, err := parseArgs([]string{"--tui"})
-	if err != nil || optsTUI.command != "--tui" || optsTUI.withProxy {
-		t.Fatalf("expected --tui command with withProxy=false, got %+v, err=%v", optsTUI, err)
-	}
-
-	optsWithProxy, err := parseArgs([]string{"--tui", "--with-proxy"})
-	if err != nil || optsWithProxy.command != "--tui" || !optsWithProxy.withProxy {
-		t.Fatalf("expected --tui --with-proxy with withProxy=true, got %+v, err=%v", optsWithProxy, err)
-	}
-
-	optsTray, err := parseArgs([]string{"--tray", "--no-proxy", "--lang", "en"})
-	if err != nil || !optsTray.tray || !optsTray.noProxy || optsTray.lang != "en" {
-		t.Fatalf("unexpected tray opts: %+v, err=%v", optsTray, err)
+	if err != nil || optsTUI.command != "--tui" {
+		t.Fatalf("expected --tui command, got %+v, err=%v", optsTUI, err)
 	}
 
 	optsRU, err := parseArgs([]string{"ru-install", "--force", "--path", "C:\\ag"})

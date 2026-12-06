@@ -14,18 +14,14 @@ import (
 	"time"
 
 	"agy-patcher/internal/hostenv"
-	"agy-patcher/pkg/autostart"
 	"agy-patcher/pkg/cleaner"
 	"agy-patcher/pkg/config"
-	"agy-patcher/pkg/daemon"
 	"agy-patcher/pkg/discovery"
 	"agy-patcher/pkg/env"
 	"agy-patcher/pkg/i18n"
 	"agy-patcher/pkg/linuxinstall"
 	"agy-patcher/pkg/patcher"
-	"agy-patcher/pkg/proxy"
 	"agy-patcher/pkg/rupack"
-	"agy-patcher/pkg/tray"
 )
 
 type focusPane int
@@ -40,20 +36,16 @@ type menuSection int
 
 const (
 	sectionPatch menuSection = iota
-	sectionProxy
-	sectionDNS
 	sectionRU
-	sectionTray
+	sectionTools
 	sectionLang
 )
 
-const sectionCount = 6
+const sectionCount = 4
 
 const (
 	inputAddPath      = "add-path"
 	inputEditPath     = "edit-path"
-	inputAddDNS       = "add-dns"
-	inputEditDNS      = "edit-dns"
 	inputLinuxArchive = "linux-archive"
 	inputLinuxDir     = "linux-dir"
 )
@@ -65,8 +57,6 @@ const (
 	logOK
 	logWarn
 	logErr
-	logProxy
-	logDNS
 )
 
 type logEntry struct {
@@ -104,7 +94,6 @@ type detailKind int
 const (
 	detailButton detailKind = iota
 	detailInstall
-	detailDNS
 )
 
 type detailItem struct {
@@ -115,7 +104,6 @@ type detailItem struct {
 	badge      string
 	desc       string
 	installIdx int
-	dnsIdx     int
 }
 
 type uiMsg struct {
@@ -124,23 +112,14 @@ type uiMsg struct {
 	text             string
 	installs         []installView
 	customInstallDir string
-	dnsProbes        []proxy.DNSProbeResult
-	dnsMerged        []proxy.DNSProviderSpec
-	dnsReprobe       bool
 	proxyEnv         string
 	externalProxy    string
-	proxyStarted     string
-	proxyErr         error
-	autostartOn      bool
-	daemonClient     *daemon.Client
-	daemonSnap       *daemon.StateSnapshot
 }
 
 type Options struct {
-	Version        string
-	Lang           string
-	InitialPath    string
-	AutoStartProxy bool
+	Version     string
+	Lang        string
+	InitialPath string
 }
 
 type model struct {
@@ -164,31 +143,12 @@ type model struct {
 	replacedPaths      map[string]string
 	installs           []installView
 	selected           map[string]bool
-	dnsMode            string
-	dnsCatalogURL      string
-	dnsCustomized      bool
-	dnsProviders       []proxy.DNSProviderSpec
-	hiddenDNSKeys      []string
-	dnsProbes          map[string]proxy.DNSProbeResult
 	linuxInstallView   bool
 	linuxInstallInited bool
 	linuxInstallOpts   linuxinstall.Options
 	linuxInstallPatch  bool
 	proxyEnv           string
 	externalProxy      string
-	proxyOwned         bool
-	proxyAddr          string
-	proxyNote          string
-	proxyStats         proxy.Stats
-	proxyServer        *proxy.Server
-	proxyCancel        context.CancelFunc
-	proxyDone          chan error
-	daemonClient       *daemon.Client
-	daemonSeq          uint64
-	connectingDaemon   bool
-	wantProxyPending   bool
-	autostartOn        bool
-	shutdownDaemon     bool
 	persistConfig      bool
 	logs               []logEntry
 	lastLogExportAt    time.Time
@@ -225,7 +185,7 @@ func Run(version, lang, initialPath string) error {
 	})
 }
 
-// RunWithOptions launches the interactive TUI with optional proxy takeover state.
+// RunWithOptions launches the interactive TUI.
 func RunWithOptions(opts Options) error {
 	term, err := openTerminal()
 	if err != nil {
@@ -242,8 +202,6 @@ func RunWithOptions(opts Options) error {
 	m := newModel(opts.Version, lang, opts.InitialPath)
 	m.persistConfig = true
 	m.applyStoredConfig(cfg)
-	m.connectingDaemon = opts.AutoStartProxy
-	m.wantProxyPending = opts.AutoStartProxy
 	i18n.SetLanguage(m.lang)
 
 	defer close(m.doneCh)
@@ -281,57 +239,7 @@ func RunWithOptions(opts Options) error {
 		}
 	}
 
-	// Render first frame immediately so console never sits blank while attaching daemon.
 	redraw(true)
-
-	go func(initLang string, autoProxy bool) {
-		cl, snap, dErr := attachOrSpawnDaemon(opts.Version, initLang, autoProxy)
-		if dErr != nil || cl == nil {
-			if autoProxy {
-				errText := "unavailable"
-				if dErr != nil {
-					errText = dErr.Error()
-				}
-				m.postEvent(uiMsg{kind: "daemon_failed", text: errText})
-			}
-			return
-		}
-		if snap != nil && snap.Lang != initLang {
-			if updated, lErr := cl.SetLang(initLang); lErr == nil && updated != nil {
-				snap = updated
-			}
-		}
-		var seq uint64
-		if snap != nil {
-			seq = snap.NextSeq
-		}
-		m.postEvent(uiMsg{
-			kind:         "daemon_ready",
-			daemonClient: cl,
-			daemonSnap:   snap,
-		})
-
-		poll := time.NewTicker(250 * time.Millisecond)
-		defer poll.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-m.doneCh:
-				return
-			case <-poll.C:
-				nextSnap, err := cl.State(seq)
-				if err != nil {
-					m.postEvent(uiMsg{kind: "daemon_lost"})
-					return
-				}
-				if nextSnap != nil {
-					seq = nextSnap.NextSeq
-					m.postEvent(uiMsg{kind: "daemon_state", daemonSnap: nextSnap})
-				}
-			}
-		}
-	}(m.lang, opts.AutoStartProxy)
 
 	for !m.quitting {
 		select {
@@ -357,42 +265,17 @@ func RunWithOptions(opts Options) error {
 				m.spinIdx++
 				needRedraw = true
 			}
-			if m.proxyOwned {
-				needRedraw = true
-			}
 			if needRedraw {
 				redraw(resized)
 			}
 		}
 	}
 
-	if m.shutdownDaemon {
-		if m.daemonClient != nil {
-			_ = m.daemonClient.Shutdown()
-		} else {
-			m.stopProxyIfOwned()
-		}
-	} else if m.daemonClient == nil {
-		// Standalone fallback without daemon
-		m.stopProxyIfOwned()
-	}
 	return nil
-}
-
-func attachOrSpawnDaemon(version, initLang string, autoProxy bool) (*daemon.Client, *daemon.StateSnapshot, error) {
-	if autoProxy {
-		return tray.EnsureDaemon(tray.LaunchOptions{
-			Version:    version,
-			Lang:       initLang,
-			StartProxy: true,
-		})
-	}
-	return daemon.Connect()
 }
 
 func newModel(version, lang, initialPath string) *model {
 	norm := i18n.NormalizeLang(lang)
-	autoOn, _ := autostart.IsEnabled()
 	m := &model{
 		version:       version,
 		lang:          norm,
@@ -400,10 +283,6 @@ func newModel(version, lang, initialPath string) *model {
 		osGOOS:        runtime.GOOS,
 		selected:      make(map[string]bool),
 		replacedPaths: make(map[string]string),
-		dnsMode:       proxy.DNSModeAuto,
-		dnsProviders:  proxy.DefaultDNSProviders(),
-		dnsProbes:     make(map[string]proxy.DNSProbeResult),
-		autostartOn:   autoOn,
 		events:        make(chan uiMsg, 128),
 		doneCh:        make(chan struct{}),
 	}
@@ -440,10 +319,6 @@ func (m *model) applyStoredConfig(cfg config.Config) {
 			m.selected[key] = false
 		}
 	}
-	m.dnsMode, m.dnsProviders = daemon.EffectiveDNS(cfg)
-	m.dnsCustomized = cfg.DNSCustomized
-	m.dnsCatalogURL = strings.TrimSpace(cfg.DNSCatalogURL)
-	m.hiddenDNSKeys = append([]string(nil), cfg.HiddenDNSKeys...)
 }
 
 func (m *model) saveConfig() {
@@ -456,19 +331,11 @@ func (m *model) saveConfig() {
 			deselected = append(deselected, key)
 		}
 	}
-	dnsMode, dnsProviders := daemon.ConfigFromDNS(m.dnsMode, m.dnsProviders)
-	userDNS := daemon.ExtractUserDNSProviders(m.dnsProviders)
 	_ = config.Save(config.Config{
-		Lang:             m.lang,
-		ManualPaths:      m.manualPaths,
-		ReplacedPaths:    m.replacedPaths,
-		Deselected:       deselected,
-		DNSMode:          dnsMode,
-		DNSCatalogURL:    m.dnsCatalogURL,
-		DNSCustomized:    m.dnsCustomized,
-		DNSProviders:     dnsProviders,
-		UserDNSProviders: userDNS,
-		HiddenDNSKeys:    append([]string(nil), m.hiddenDNSKeys...),
+		Lang:          m.lang,
+		ManualPaths:   m.manualPaths,
+		ReplacedPaths: m.replacedPaths,
+		Deselected:    deselected,
 	})
 }
 
@@ -540,37 +407,6 @@ func (m *model) desktopRUStatus() (applicable bool, installed bool, ver string) 
 	return false, false, ""
 }
 
-func (m *model) dnsCounts() (active, total int) {
-	total = len(m.dnsProviders)
-	for _, p := range m.dnsProviders {
-		if p.Enabled {
-			active++
-		}
-	}
-	return active, total
-}
-
-func (m *model) dnsModeLabel() string {
-	if proxy.NormalizeDNSMode(m.dnsMode) == proxy.DNSModeStrict {
-		return m.t("tui_dns_mode_strict")
-	}
-	return m.t("tui_dns_mode_auto")
-}
-
-func (m *model) formatDNSSummary() string {
-	var names []string
-	for _, p := range m.dnsProviders {
-		if p.Enabled {
-			names = append(names, p.Name)
-		}
-	}
-	list := m.t("tui_dns_summary_none")
-	if len(names) > 0 {
-		list = strings.Join(names, ", ")
-	}
-	return m.t("tui_dns_summary", m.dnsModeLabel(), list)
-}
-
 func (m *model) firstDetailIdxOfKind(k detailKind) int {
 	_, _, items := m.detailItems()
 	for i, it := range items {
@@ -614,10 +450,6 @@ func (m *model) inputPromptMeta() (string, string) {
 	switch m.inputKind {
 	case inputEditPath:
 		return m.t("tui_prompt_edit_path"), m.t("tui_prompt_edit_hint")
-	case inputAddDNS:
-		return m.t("tui_prompt_dns_add"), m.t("tui_prompt_dns_hint")
-	case inputEditDNS:
-		return m.t("tui_prompt_dns_edit"), m.t("tui_prompt_edit_hint")
 	case inputLinuxArchive:
 		return m.t("tui_prompt_linux_archive"), m.t("tui_prompt_edit_hint")
 	case inputLinuxDir:
@@ -628,18 +460,7 @@ func (m *model) inputPromptMeta() (string, string) {
 }
 
 func (m *model) sectionItems() []actionItem {
-	proxyBadge := fgMuted + "○ OFF" + ansiReset
-	if m.proxyOwned {
-		proxyBadge = fgGreen + "● ON" + ansiReset
-	} else if m.externalProxy != "" {
-		proxyBadge = fgCyan + "● EXT" + ansiReset
-	}
-
 	langBadge := fgAccent + strings.ToUpper(m.lang) + ansiReset
-	autoBadge := fgMuted + "Auto ○" + ansiReset
-	if m.autostartOn {
-		autoBadge = fgGreen + "Auto ●" + ansiReset
-	}
 
 	ruApp, ruInst, ruVer := m.desktopRUStatus()
 	ruBadge := fgMuted + "—" + ansiReset
@@ -669,18 +490,10 @@ func (m *model) sectionItems() []actionItem {
 		patchBadge = fgYellow + fmt.Sprintf("(%d/%d)", sel, tot) + ansiReset
 	}
 
-	dnsActive, dnsTotal := m.dnsCounts()
-	dnsBadge := fgRed + fmt.Sprintf("(%d/%d)", dnsActive, dnsTotal) + ansiReset
-	if dnsActive > 0 {
-		dnsBadge = fgCyan + fmt.Sprintf("(%d/%d)", dnsActive, dnsTotal) + ansiReset
-	}
-
 	return []actionItem{
 		{id: "sec-patch", key: "1", label: m.t("tui_sec_patch"), badge: patchBadge},
-		{id: "sec-proxy", key: "P", label: m.t("tui_sec_proxy"), badge: proxyBadge},
-		{id: "sec-dns", key: "D", label: m.t("tui_sec_dns"), badge: dnsBadge},
 		{id: "sec-ru", key: "6", label: m.t("tui_sec_ru"), badge: ruBadge},
-		{id: "sec-tray", key: "T", label: m.t("tui_sec_tray"), badge: autoBadge},
+		{id: "sec-tools", key: "4", label: m.t("tui_sec_tools")},
 		{id: "sec-lang", key: "L", label: m.t("tui_sec_lang"), badge: langBadge},
 	}
 }
@@ -846,78 +659,6 @@ func (m *model) detailItems() (title string, headerLines []string, items []detai
 		}
 		return title, headerLines, items
 
-	case sectionProxy:
-		title = m.t("tui_title_proxy")
-		proxyLabel := m.t("tui_btn_proxy_start")
-		proxyBadge := fgMuted + "○ OFF" + ansiReset
-		modeText := m.t("tui_state_stopped")
-		if m.proxyOwned {
-			proxyLabel = m.t("tui_btn_proxy_stop")
-			proxyBadge = fgGreen + "● ON" + ansiReset
-			if m.daemonClient != nil {
-				modeText = fmt.Sprintf("%s (%s)", m.proxyAddr, m.t("tui_mode_daemon"))
-			} else {
-				modeText = fmt.Sprintf("%s (%s)", m.proxyAddr, m.t("tui_mode_embedded"))
-			}
-		} else if m.externalProxy != "" {
-			proxyBadge = fgCyan + "● EXT" + ansiReset
-			modeText = fmt.Sprintf("%s (%s)", m.externalProxy, m.t("tui_mode_external"))
-		} else if m.proxyNote != "" {
-			modeText = m.proxyNote
-		}
-		envVal := m.proxyEnv
-		if envVal == "" {
-			envVal = m.t("tui_not_set")
-		}
-		headerLines = []string{
-			fmt.Sprintf("%s%s:%s %s", fgMuted, m.t("tui_label_status"), ansiReset, modeText),
-			fmt.Sprintf("%s%s:%s %s", fgMuted, env.ProxyVar, ansiReset, envVal),
-			fgMuted + m.formatDNSSummary() + ansiReset,
-		}
-		items = []detailItem{
-			{kind: detailButton, id: "proxy", key: "P", label: proxyLabel, badge: proxyBadge},
-		}
-		return title, headerLines, items
-
-	case sectionDNS:
-		activeCnt, totalCnt := m.dnsCounts()
-		modeStr := m.dnsModeLabel()
-		title = m.t("tui_title_dns", activeCnt, totalCnt, modeStr)
-		modeBadge := fgCyan + modeStr + ansiReset
-		if proxy.NormalizeDNSMode(m.dnsMode) == proxy.DNSModeStrict {
-			modeBadge = fgYellow + modeStr + ansiReset
-		}
-		headerLines = []string{
-			fgMuted + m.t("tui_dns_header_mode") + ansiReset,
-			fgMuted + m.t("tui_dns_header_keys") + ansiReset,
-		}
-		if len(m.dnsProviders) == 0 {
-			headerLines = append(headerLines, fgYellow+m.t("tui_dns_empty")+ansiReset)
-		}
-		syncBadge := ""
-		if len(m.hiddenDNSKeys) > 0 {
-			syncBadge = fgYellow + m.t("tui_dns_hidden_badge", len(m.hiddenDNSKeys)) + ansiReset
-		}
-		items = []detailItem{
-			{kind: detailButton, id: "dns-mode", key: "M", label: m.t("tui_btn_dns_mode"), badge: modeBadge},
-			{kind: detailButton, id: "dns-add", key: "+", label: m.t("tui_btn_dns_add")},
-			{kind: detailButton, id: "dns-check", key: "V", label: m.t("tui_btn_dns_check")},
-			{kind: detailButton, id: "dns-sync", key: "U", label: m.t("tui_btn_dns_sync"), badge: syncBadge},
-		}
-		for i := range m.dnsProviders {
-			items = append(items, detailItem{
-				kind:   detailDNS,
-				id:     "dns-item",
-				dnsIdx: i,
-			})
-		}
-		items = append(items, detailItem{
-			kind:  detailButton,
-			id:    "dns-reset",
-			label: m.t("tui_btn_dns_reset"),
-		})
-		return title, headerLines, items
-
 	case sectionRU:
 		title = m.t("tui_title_ru")
 		ruApp, ruInst, ruVer := m.desktopRUStatus()
@@ -962,30 +703,11 @@ func (m *model) detailItems() (title string, headerLines []string, items []detai
 		}
 		return title, headerLines, items
 
-	case sectionTray:
-		title = m.t("tui_title_tray")
-		autoBadge := fgMuted + "○ OFF" + ansiReset
-		if m.autostartOn {
-			autoBadge = fgGreen + "● ON" + ansiReset
-		}
-		trayState := fgMuted + m.t("tui_daemon_standalone") + ansiReset
-		if m.daemonClient != nil {
-			trayState = fgGreen + m.t("tui_daemon_active", m.daemonClient.Info().PID) + ansiReset
-		} else if m.connectingDaemon {
-			trayState = fgYellow + m.t("tui_daemon_connecting") + ansiReset
-		}
-		headerLines = []string{
-			fmt.Sprintf("%s%s:%s %s", fgMuted, m.t("tui_label_daemon"), ansiReset, trayState),
-		}
-		trayLabel := m.t("tui_btn_tray_win")
-		if runtime.GOOS != "windows" {
-			trayLabel = m.t("tui_btn_tray_unix")
-		}
+	case sectionTools:
+		title = m.t("tui_title_tools")
 		items = []detailItem{
-			{kind: detailButton, id: "tray", key: "T", label: trayLabel},
-			{kind: detailButton, id: "autostart", key: "B", label: m.t("tui_btn_autostart"), badge: autoBadge},
-			{kind: detailButton, id: "save-logs", key: "W", label: m.t("tui_btn_save_logs")},
 			{kind: detailButton, id: "clean", key: "4", label: m.t("tui_btn_clean")},
+			{kind: detailButton, id: "save-logs", key: "W", label: m.t("tui_btn_save_logs")},
 			{kind: detailButton, id: "quit", key: "Q", label: m.t("tui_btn_quit")},
 		}
 		return title, headerLines, items
@@ -1042,7 +764,6 @@ func (m *model) clampDetailIdx() {
 
 func (m *model) handleKey(ev KeyEvent) {
 	if ev.Kind == KeyCtrlC {
-		m.shutdownDaemon = true
 		m.quitting = true
 		return
 	}
@@ -1084,11 +805,8 @@ func (m *model) handleKey(ev KeyEvent) {
 			_, _, items := m.detailItems()
 			if m.detailIdx >= 0 && m.detailIdx < len(items) {
 				it := items[m.detailIdx]
-				switch it.kind {
-				case detailInstall:
+				if it.kind == detailInstall {
 					m.deleteOrRevertInstallAt(it.installIdx)
-				case detailDNS:
-					m.removeDNSAt(it.dnsIdx)
 				}
 			}
 		}
@@ -1115,54 +833,10 @@ func (m *model) handleKey(ev KeyEvent) {
 				m.focus = focusDetail
 				m.detailIdx = m.firstDetailIdxOfKind(detailInstall)
 				m.clampDetailIdx()
-			} else if m.sectionIdx == sectionDNS && len(m.dnsProviders) > 0 {
-				m.focus = focusDetail
-				m.detailIdx = m.firstDetailIdxOfKind(detailDNS)
-				m.clampDetailIdx()
 			} else {
 				m.focus = focusDetail
 				m.clampDetailIdx()
 			}
-		case '+', '=':
-			if ev.Rune == '+' && m.sectionIdx == sectionDNS {
-				m.executeAction("dns-add")
-			} else if ev.Rune == '=' && m.focus == focusDetail && m.sectionIdx == sectionDNS {
-				_, _, items := m.detailItems()
-				if m.detailIdx >= 0 && m.detailIdx < len(items) && items[m.detailIdx].kind == detailDNS {
-					m.moveDNSAt(items[m.detailIdx].dnsIdx, 1)
-				}
-			}
-		case '-', '[', 'х', 'Х':
-			if m.focus == focusDetail && m.sectionIdx == sectionDNS {
-				_, _, items := m.detailItems()
-				if m.detailIdx >= 0 && m.detailIdx < len(items) && items[m.detailIdx].kind == detailDNS {
-					m.moveDNSAt(items[m.detailIdx].dnsIdx, -1)
-				}
-			}
-		case ']', 'ъ', 'Ъ':
-			if m.focus == focusDetail && m.sectionIdx == sectionDNS {
-				_, _, items := m.detailItems()
-				if m.detailIdx >= 0 && m.detailIdx < len(items) && items[m.detailIdx].kind == detailDNS {
-					m.moveDNSAt(items[m.detailIdx].dnsIdx, 1)
-				}
-			}
-		case 'm', 'M', 'ь', 'Ь':
-			if m.sectionIdx == sectionDNS {
-				m.toggleDNSMode()
-			}
-		case 'v', 'V', 'м', 'М':
-			if m.sectionIdx == sectionDNS {
-				m.executeAction("dns-check")
-			}
-		case 'u', 'U', 'г', 'Г':
-			if m.sectionIdx == sectionDNS {
-				m.executeAction("dns-sync")
-			}
-		case 'd', 'D', 'в', 'В':
-			m.sectionIdx = sectionDNS
-			m.focus = focusDetail
-			m.detailIdx = 0
-			m.clampDetailIdx()
 		case 'a', 'A', 'ф', 'Ф':
 			m.toggleAllInstalls()
 		case 's', 'S', 'ы', 'Ы':
@@ -1170,19 +844,12 @@ func (m *model) handleKey(ev KeyEvent) {
 			m.focus = focusDetail
 			m.detailIdx = m.firstDetailIdxOfKind(detailInstall)
 			m.clampDetailIdx()
-		case 't', 'T', 'е', 'Е':
-			m.executeAction("tray")
-		case 'b', 'B', 'и', 'И':
-			m.executeAction("autostart")
 		case 'q', 'Q', 'й', 'Й':
-			m.shutdownDaemon = true
 			m.quitting = true
 		case 'l', 'L', 'д', 'Д':
 			m.toggleLang()
 		case 'r', 'R', 'к', 'К':
 			m.triggerScan()
-		case 'p', 'P', 'з', 'З':
-			m.toggleProxy()
 		case 'c', 'C', 'с', 'С':
 			m.logs = nil
 			m.logScroll = 0
@@ -1198,8 +865,6 @@ func (m *model) handleKey(ev KeyEvent) {
 			} else {
 				m.executeAction("patch")
 			}
-		case '2':
-			m.executeAction("proxy")
 		case '3':
 			m.executeAction("restore")
 		case '4':
@@ -1222,8 +887,6 @@ func (m *model) activateDetailItem(it detailItem, allowDestructive bool) {
 	switch it.kind {
 	case detailInstall:
 		m.toggleInstallAt(it.installIdx)
-	case detailDNS:
-		m.toggleDNSAt(it.dnsIdx)
 	default:
 		if !allowDestructive && (it.id == "clean" || it.id == "quit" || it.id == "restore" || it.id == "ru-restore") {
 			return
@@ -1236,11 +899,9 @@ func (m *model) configureDetailItem(it detailItem) {
 	switch it.kind {
 	case detailInstall:
 		m.openPathEdit(it.installIdx)
-	case detailDNS:
-		m.openDNSEdit(it.dnsIdx)
 	default:
 		switch it.id {
-		case "path", "dns-add", "dns-mode", "lang-ru", "lang-en", "lang",
+		case "path", "lang-ru", "lang-en", "lang",
 			"linux-install-open", "li-archive", "li-desktop", "li-sandbox", "li-bin", "li-patch", "li-back":
 			m.executeAction(it.id)
 		case "li-scope":
@@ -1261,13 +922,6 @@ func (m *model) openPathEdit(idx int) {
 		return
 	}
 	m.openInput(inputEditPath, m.installs[idx].install.Path, idx)
-}
-
-func (m *model) openDNSEdit(idx int) {
-	if idx < 0 || idx >= len(m.dnsProviders) {
-		return
-	}
-	m.openInput(inputEditDNS, proxy.FormatDNSProviderInput(m.dnsProviders[idx]), idx)
 }
 
 func (m *model) deleteOrRevertInstallAt(idx int) {
@@ -1307,133 +961,6 @@ func (m *model) deleteOrRevertInstallAt(idx int) {
 	m.triggerScan()
 }
 
-func cloneDNSList(list []proxy.DNSProviderSpec) []proxy.DNSProviderSpec {
-	if len(list) == 0 {
-		return nil
-	}
-	out := make([]proxy.DNSProviderSpec, 0, len(list))
-	for _, p := range list {
-		out = append(out, proxy.DNSProviderSpec{
-			Name:        p.Name,
-			Kind:        p.Kind,
-			Target:      p.Target,
-			FallbackIPs: append([]string(nil), p.FallbackIPs...),
-			Enabled:     p.Enabled,
-		})
-	}
-	return out
-}
-
-func (m *model) syncDNS(customized bool) {
-	m.dnsMode = proxy.NormalizeDNSMode(m.dnsMode)
-	m.dnsCustomized = customized
-	m.saveConfig()
-	if m.proxyOwned && m.proxyServer != nil && m.proxyServer.Pool != nil {
-		m.proxyServer.Pool.UpdateDNS(m.dnsMode, cloneDNSList(m.dnsProviders))
-	}
-	if m.daemonClient != nil {
-		cl := m.daemonClient
-		mode := m.dnsMode
-		list := cloneDNSList(m.dnsProviders)
-		go func() {
-			_, _ = cl.SetDNS(mode, list)
-		}()
-	}
-}
-
-func (m *model) toggleDNSAt(idx int) {
-	if idx < 0 || idx >= len(m.dnsProviders) {
-		return
-	}
-	m.dnsProviders[idx].Enabled = !m.dnsProviders[idx].Enabled
-	m.syncDNS(true)
-}
-
-func (m *model) moveDNSAt(idx, delta int) {
-	if idx < 0 || idx >= len(m.dnsProviders) {
-		return
-	}
-	newIdx := idx + delta
-	if newIdx < 0 || newIdx >= len(m.dnsProviders) {
-		return
-	}
-	m.dnsProviders[idx], m.dnsProviders[newIdx] = m.dnsProviders[newIdx], m.dnsProviders[idx]
-	m.detailIdx += delta
-	m.clampDetailIdx()
-	m.syncDNS(true)
-}
-
-func (m *model) removeDNSAt(idx int) {
-	if idx < 0 || idx >= len(m.dnsProviders) {
-		return
-	}
-	removed := m.dnsProviders[idx]
-	m.dnsProviders = append(m.dnsProviders[:idx], m.dnsProviders[idx+1:]...)
-	m.clampDetailIdx()
-	m.syncDNS(true)
-	m.addLog(logOK, m.t("tui_log_dns_removed", removed.Name))
-}
-
-func (m *model) toggleDNSMode() {
-	if proxy.NormalizeDNSMode(m.dnsMode) == proxy.DNSModeStrict {
-		m.dnsMode = proxy.DNSModeAuto
-	} else {
-		m.dnsMode = proxy.DNSModeStrict
-	}
-	m.syncDNS(true)
-	m.addLog(logOK, m.t("tui_log_dns_mode", m.dnsModeLabel()))
-}
-
-func (m *model) resetDNSDefaults() {
-	m.dnsMode = proxy.DNSModeAuto
-	m.dnsProviders = proxy.DefaultDNSProviders()
-	m.hiddenDNSKeys = nil
-	m.dnsProbes = make(map[string]proxy.DNSProbeResult)
-	m.clampDetailIdx()
-	m.syncDNS(false)
-	m.addLog(logOK, m.t("tui_log_dns_reset", len(m.dnsProviders)))
-}
-
-func (m *model) triggerDNSProbe() {
-	if m.busy != "" || len(m.dnsProviders) == 0 {
-		return
-	}
-	list := append([]proxy.DNSProviderSpec(nil), m.dnsProviders...)
-	m.busy = m.t("tui_busy_dns_check")
-	m.addLog(logInfo, m.t("tui_log_dns_check_start", len(list)))
-	go func() {
-		res := proxy.ProbeProviders(context.Background(), list, proxy.ProbeOptions{})
-		m.postEvent(uiMsg{kind: "dns_probe_done", dnsProbes: res})
-	}()
-}
-
-func (m *model) triggerDNSSync() {
-	if m.busy != "" {
-		return
-	}
-	curList := append([]proxy.DNSProviderSpec(nil), m.dnsProviders...)
-	catalogURL := m.dnsCatalogURL
-	m.busy = m.t("tui_busy_dns_sync")
-	go func() {
-		var userSaved []proxy.DNSProviderSpec
-		for _, sp := range curList {
-			if sp.Source == proxy.DNSSourceUser {
-				userSaved = append(userSaved, sp)
-			}
-		}
-		cat, err := proxy.FetchRepoCatalog(context.Background(), catalogURL, "")
-		if err != nil {
-			cat = proxy.EmbeddedCatalog()
-			m.postLog(logWarn, m.t("tui_log_dns_sync_err", err, len(cat.Providers)))
-		}
-		merged, stats := proxy.SyncCatalogProviders(curList, userSaved, cat.Providers)
-		if err == nil {
-			m.postLog(logOK, m.t("tui_log_dns_sync_ok", stats.Added, stats.Updated, stats.Removed, len(merged)))
-		}
-		m.postEvent(uiMsg{kind: "dns_sync_done", dnsMerged: merged, dnsReprobe: true})
-	}()
-}
-
 func (m *model) handleInputKey(ev KeyEvent) {
 	switch ev.Kind {
 	case KeyEsc:
@@ -1459,10 +986,6 @@ func (m *model) handleInputKey(ev KeyEvent) {
 		switch kind {
 		case inputEditPath:
 			m.submitEditPath(editIdx, buf)
-		case inputAddDNS:
-			m.submitAddDNS(buf)
-		case inputEditDNS:
-			m.submitEditDNS(editIdx, buf)
 		case inputLinuxArchive:
 			m.submitLinuxArchive(buf)
 		case inputLinuxDir:
@@ -1584,41 +1107,6 @@ func (m *model) submitEditPath(idx int, rawBuf string) {
 	m.triggerScan()
 }
 
-func (m *model) submitAddDNS(rawBuf string) {
-	if strings.TrimSpace(rawBuf) == "" {
-		return
-	}
-	sp, err := proxy.ParseDNSProviderInput(rawBuf)
-	if err != nil {
-		m.addLog(logErr, m.t("tui_log_dns_err", err))
-		return
-	}
-	sp.Source = proxy.DNSSourceUser
-	m.dnsProviders = append(m.dnsProviders, sp)
-	m.sectionIdx = sectionDNS
-	m.focus = focusDetail
-	m.detailIdx = m.firstDetailIdxOfKind(detailDNS) + len(m.dnsProviders) - 1
-	m.clampDetailIdx()
-	m.syncDNS(true)
-	m.addLog(logOK, m.t("tui_log_dns_added", strings.ToUpper(sp.Kind), sp.Name, sp.Target))
-}
-
-func (m *model) submitEditDNS(idx int, rawBuf string) {
-	if strings.TrimSpace(rawBuf) == "" || idx < 0 || idx >= len(m.dnsProviders) {
-		return
-	}
-	sp, err := proxy.ParseDNSProviderInput(rawBuf)
-	if err != nil {
-		m.addLog(logErr, m.t("tui_log_dns_err", err))
-		return
-	}
-	sp.Enabled = m.dnsProviders[idx].Enabled
-	sp.Source = proxy.DNSSourceUser
-	m.dnsProviders[idx] = sp
-	m.syncDNS(true)
-	m.addLog(logOK, m.t("tui_log_dns_updated", idx+1, sp.Name, sp.Target))
-}
-
 func (m *model) moveSelection(delta int) {
 	switch m.focus {
 	case focusSections:
@@ -1650,28 +1138,12 @@ func (m *model) executeAction(id string) {
 	switch id {
 	case "patch":
 		m.triggerPatch()
-	case "proxy":
-		m.toggleProxy()
 	case "restore":
 		m.triggerRestore()
 	case "clean":
 		m.triggerClean()
-	case "tray":
-		m.minimizeToTray()
-	case "autostart":
-		m.toggleAutostart()
 	case "path":
 		m.openInput(inputAddPath, "", -1)
-	case "dns-add":
-		m.openInput(inputAddDNS, "", -1)
-	case "dns-check":
-		m.triggerDNSProbe()
-	case "dns-sync":
-		m.triggerDNSSync()
-	case "dns-mode":
-		m.toggleDNSMode()
-	case "dns-reset":
-		m.resetDNSDefaults()
 	case "linux-install-open":
 		if m.isLinux() {
 			m.ensureLinuxInstallDefaults()
@@ -1729,7 +1201,6 @@ func (m *model) executeAction(id string) {
 	case "save-logs":
 		m.exportLogsToFile()
 	case "quit":
-		m.shutdownDaemon = true
 		m.quitting = true
 	}
 }
@@ -1743,12 +1214,6 @@ func (m *model) setLang(target string) {
 	m.langAtom.Store(norm)
 	i18n.SetLanguage(norm)
 	m.saveConfig()
-	if m.daemonClient != nil {
-		cl := m.daemonClient
-		go func() {
-			_, _ = cl.SetLang(norm)
-		}()
-	}
 }
 
 func (m *model) toggleLang() {
@@ -1759,109 +1224,10 @@ func (m *model) toggleLang() {
 	}
 }
 
-func parseDaemonLevel(s string) logLevel {
-	switch s {
-	case "ok":
-		return logOK
-	case "warn":
-		return logWarn
-	case "err":
-		return logErr
-	case "proxy":
-		return logProxy
-	case "dns":
-		return logDNS
-	default:
-		return logInfo
-	}
-}
-
-func (m *model) applyDaemonSnapshot(snap *daemon.StateSnapshot) {
-	if snap == nil {
-		return
-	}
-	m.proxyOwned = snap.ProxyOwned
-	m.proxyAddr = snap.ProxyAddr
-	m.externalProxy = snap.ExternalProxy
-	m.proxyNote = snap.ProxyNote
-	m.proxyStats = snap.Stats
-	m.autostartOn = snap.AutostartOn
-	if snap.ProxyOwned {
-		if pv := env.GetProxyVar(); pv != "" {
-			m.proxyEnv = pv
-		} else if snap.ProxyAddr != "" {
-			m.proxyEnv = "http://" + snap.ProxyAddr
-		}
-	} else {
-		m.proxyEnv = env.GetProxyVar()
-	}
-	for _, entry := range snap.Logs {
-		if entry.Seq <= m.daemonSeq {
-			continue
-		}
-		m.daemonSeq = entry.Seq
-		m.logs = append(m.logs, logEntry{
-			ts:    entry.TS,
-			level: parseDaemonLevel(entry.Level),
-			msg:   entry.Msg,
-		})
-		if len(m.logs) > maxTUILogs {
-			m.logs = m.logs[len(m.logs)-maxTUILogs:]
-		}
-	}
-	if snap.NextSeq > m.daemonSeq {
-		m.daemonSeq = snap.NextSeq
-	}
-}
-
 func (m *model) handleMsg(msg uiMsg) {
 	switch msg.kind {
 	case "log":
 		m.addLog(msg.level, msg.text)
-	case "daemon_ready":
-		m.connectingDaemon = false
-		m.daemonClient = msg.daemonClient
-		m.applyDaemonSnapshot(msg.daemonSnap)
-		if msg.daemonClient != nil {
-			cl := msg.daemonClient
-			curLang := m.lang
-			if msg.daemonSnap != nil && msg.daemonSnap.Lang != curLang {
-				go func() {
-					_, _ = cl.SetLang(curLang)
-				}()
-			}
-			if msg.daemonSnap != nil && !equalDNSConfig(m.dnsMode, m.dnsProviders, msg.daemonSnap.DNSMode, msg.daemonSnap.DNSProviders) {
-				mode := m.dnsMode
-				list := cloneDNSList(m.dnsProviders)
-				go func() {
-					_, _ = cl.SetDNS(mode, list)
-				}()
-			}
-		}
-		if m.wantProxyPending {
-			m.wantProxyPending = false
-			if !m.proxyOwned {
-				m.toggleProxy()
-			}
-		}
-	case "daemon_failed":
-		m.connectingDaemon = false
-		m.addLog(logWarn, m.t("tui_log_daemon_failed", msg.text))
-		if m.wantProxyPending {
-			m.wantProxyPending = false
-			m.toggleProxy()
-		}
-	case "daemon_state":
-		m.applyDaemonSnapshot(msg.daemonSnap)
-	case "daemon_lost":
-		if m.daemonClient != nil {
-			m.daemonClient = nil
-			m.proxyOwned = false
-			m.proxyAddr = ""
-			m.proxyStats = proxy.Stats{}
-			m.addLog(logWarn, m.t("tui_log_daemon_lost"))
-			m.triggerScan()
-		}
 	case "scan_done":
 		m.scanning = false
 		m.installs = msg.installs
@@ -1871,10 +1237,7 @@ func (m *model) handleMsg(msg uiMsg) {
 			}
 		}
 		m.proxyEnv = msg.proxyEnv
-		if m.daemonClient == nil {
-			m.externalProxy = msg.externalProxy
-			m.autostartOn = msg.autostartOn
-		}
+		m.externalProxy = msg.externalProxy
 		m.clampDetailIdx()
 	case "task_done":
 		m.busy = ""
@@ -1898,91 +1261,6 @@ func (m *model) handleMsg(msg uiMsg) {
 		m.linuxInstallView = false
 		m.detailIdx = 0
 		m.triggerScan()
-	case "dns_probe_done":
-		m.busy = ""
-		if m.dnsProbes == nil {
-			m.dnsProbes = make(map[string]proxy.DNSProbeResult)
-		}
-		subCount := 0
-		reachableCount := 0
-		failedKeys := make(map[string]bool)
-		for _, r := range msg.dnsProbes {
-			m.dnsProbes[r.Key] = r
-			switch r.Status {
-			case proxy.ProbeSub:
-				subCount++
-				reachableCount++
-				m.addLog(logOK, m.t("tui_log_dns_check_sub", r.Name, r.LatencyMs, r.Summary))
-			case proxy.ProbeDirect:
-				reachableCount++
-				m.addLog(logWarn, m.t("tui_log_dns_check_direct", r.Name, r.LatencyMs))
-			case proxy.ProbeTLSErr:
-				failedKeys[r.Key] = true
-				m.addLog(logErr, m.t("tui_log_dns_check_tlserr", r.Name, r.LatencyMs, r.Summary))
-			default:
-				failedKeys[r.Key] = true
-				m.addLog(logErr, m.t("tui_log_dns_check_err", r.Name, r.LatencyMs, r.Summary))
-			}
-		}
-		m.addLog(logInfo, m.t("tui_log_dns_check_done", subCount, len(msg.dnsProbes)))
-		if len(failedKeys) > 0 {
-			if reachableCount == 0 {
-				m.addLog(logWarn, m.t("tui_log_dns_quarantine_skip_offline"))
-			} else {
-				hiddenSet := make(map[string]bool, len(m.hiddenDNSKeys)+len(failedKeys))
-				for _, k := range m.hiddenDNSKeys {
-					hiddenSet[k] = true
-				}
-				kept := make([]proxy.DNSProviderSpec, 0, len(m.dnsProviders))
-				newlyHidden := 0
-				for _, sp := range m.dnsProviders {
-					key := proxy.ProviderSyncKey(sp)
-					// Quarantine unreachable catalog servers until next [U] sync; never hide user-added entries.
-					if sp.Source != proxy.DNSSourceUser && failedKeys[key] {
-						if !hiddenSet[key] {
-							hiddenSet[key] = true
-							m.hiddenDNSKeys = append(m.hiddenDNSKeys, key)
-						}
-						newlyHidden++
-						continue
-					}
-					kept = append(kept, sp)
-				}
-				if newlyHidden > 0 {
-					m.dnsProviders = kept
-					m.clampDetailIdx()
-					m.syncDNS(m.dnsCustomized)
-					m.addLog(logWarn, m.t("tui_log_dns_quarantined", newlyHidden))
-				}
-			}
-		}
-	case "dns_sync_done":
-		m.busy = ""
-		m.hiddenDNSKeys = nil
-		m.dnsProbes = make(map[string]proxy.DNSProbeResult)
-		if len(msg.dnsMerged) > 0 {
-			m.dnsProviders = msg.dnsMerged
-			m.clampDetailIdx()
-			m.syncDNS(m.dnsCustomized)
-		}
-		if msg.dnsReprobe && len(m.dnsProviders) > 0 {
-			m.triggerDNSProbe()
-		}
-	case "proxy_ready":
-		m.proxyOwned = true
-		m.proxyAddr = msg.proxyStarted
-		m.proxyEnv = env.GetProxyVar()
-		m.addLog(logProxy, m.t("daemon_proxy_listening", msg.proxyStarted))
-	case "proxy_exit":
-		m.proxyOwned = false
-		m.proxyAddr = ""
-		m.proxyServer = nil
-		if msg.proxyErr != nil {
-			m.addLog(logErr, m.t("daemon_proxy_err", msg.proxyErr))
-		} else {
-			m.addLog(logInfo, m.t("daemon_proxy_stopped"))
-		}
-		m.triggerScan()
 	}
 }
 
@@ -1997,24 +1275,6 @@ func cloneReplacedMap(in map[string]string) map[string]string {
 	return out
 }
 
-func equalDNSConfig(modeA string, listA []proxy.DNSProviderSpec, modeB string, listB []proxy.DNSProviderSpec) bool {
-	if proxy.NormalizeDNSMode(modeA) != proxy.NormalizeDNSMode(modeB) || len(listA) != len(listB) {
-		return false
-	}
-	for i := range listA {
-		a, b := listA[i], listB[i]
-		if a.Name != b.Name || a.Kind != b.Kind || a.Target != b.Target || a.Enabled != b.Enabled || len(a.FallbackIPs) != len(b.FallbackIPs) {
-			return false
-		}
-		for j := range a.FallbackIPs {
-			if a.FallbackIPs[j] != b.FallbackIPs[j] {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 func (m *model) triggerScan() {
 	if m.scanning {
 		return
@@ -2023,26 +1283,21 @@ func (m *model) triggerScan() {
 	manualCopy := append([]string(nil), m.manualPaths...)
 	replacedCopy := cloneReplacedMap(m.replacedPaths)
 	lang := m.currentLang()
-	owned := m.proxyOwned
 
 	go func() {
 		collected := collectInstalls(manualCopy, replacedCopy)
 		views := buildInstallViews(collected, lang)
 
 		extProxy := ""
-		if !owned {
-			if fp := env.DetectExternalProxy(); fp != nil {
-				extProxy = fp.Value
-			}
+		if fp := env.DetectExternalProxy(); fp != nil {
+			extProxy = fp.Value
 		}
 
-		autoOn, _ := autostart.IsEnabled()
 		m.postEvent(uiMsg{
 			kind:          "scan_done",
 			installs:      views,
 			proxyEnv:      env.GetProxyVar(),
 			externalProxy: extProxy,
-			autostartOn:   autoOn,
 		})
 	}()
 }
@@ -2325,7 +1580,7 @@ func (m *model) triggerRUInstall(force bool) {
 			res, err := rupack.Install(context.Background(), inst, rupack.InstallOptions{
 				Force: force,
 				Logf: func(lvl, msg string) {
-					m.postLog(parseDaemonLevel(lvl), msg)
+					m.postLog(parseLogLevel(lvl), msg)
 				},
 			})
 			if err != nil {
@@ -2367,7 +1622,7 @@ func (m *model) triggerRURestore() {
 	go func() {
 		for _, inst := range targets {
 			res, err := rupack.Uninstall(inst, func(lvl, msg string) {
-				m.postLog(parseDaemonLevel(lvl), msg)
+				m.postLog(parseLogLevel(lvl), msg)
 			})
 			if err != nil {
 				if errors.Is(err, rupack.ErrNoBackup) {
@@ -2393,12 +1648,6 @@ func (m *model) triggerClean() {
 	if m.busy != "" {
 		return
 	}
-	if m.daemonClient != nil {
-		cl := m.daemonClient
-		m.daemonClient = nil
-		_ = cl.Shutdown()
-	}
-	m.stopProxyIfOwned()
 	m.busy = m.t("tui_busy_clean")
 	m.addLog(logInfo, m.t("tui_log_cleaning"))
 
@@ -2422,184 +1671,11 @@ func (m *model) triggerClean() {
 		} else if rep.EnvRemoved {
 			m.postLog(logOK, m.t("tui_log_env_cleared", env.ProxyVar))
 		}
-		if err := autostart.RemoveAll(); err != nil {
-			m.postLog(logWarn, fmt.Sprintf("autostart: %v", err))
-		}
 		if err := config.Remove(); err != nil {
 			m.postLog(logWarn, fmt.Sprintf("config: %v", err))
 		}
 		m.postEvent(uiMsg{kind: "task_done"})
 	}()
-}
-
-func (m *model) toggleAutostart() {
-	if m.autostartOn {
-		if err := autostart.Disable(); err != nil {
-			m.addLog(logErr, m.t("tui_log_autostart_disable_err", err))
-			return
-		}
-		m.autostartOn = false
-		m.addLog(logOK, m.t("tui_log_autostart_disabled"))
-	} else {
-		installedPath, err := autostart.Enable()
-		if err != nil {
-			m.addLog(logErr, m.t("tui_log_autostart_enable_err", err))
-			return
-		}
-		m.autostartOn = true
-		m.addLog(logOK, m.t("tui_log_autostart_enabled", installedPath))
-	}
-	if m.daemonClient != nil {
-		cl := m.daemonClient
-		go func() {
-			_, _ = cl.RefreshAutostart()
-		}()
-	}
-}
-
-func (m *model) minimizeToTray() {
-	if m.daemonClient != nil {
-		m.shutdownDaemon = false
-		m.quitting = true
-		return
-	}
-	hadProxy := m.proxyOwned
-	m.stopProxy(hadProxy)
-	if err := tray.SpawnTrayBackground(tray.LaunchOptions{
-		Version:    m.version,
-		Lang:       m.lang,
-		StartProxy: hadProxy,
-	}); err != nil {
-		m.addLog(logErr, m.t("tui_log_tray_err", err))
-		if hadProxy {
-			m.toggleProxy()
-		}
-		return
-	}
-	m.quitting = true
-}
-
-func (m *model) toggleProxy() {
-	if m.connectingDaemon {
-		m.wantProxyPending = true
-		m.addLog(logInfo, m.t("tui_log_connecting_daemon"))
-		return
-	}
-	if m.daemonClient != nil {
-		cl := m.daemonClient
-		owned := m.proxyOwned
-		go func() {
-			var (
-				snap *daemon.StateSnapshot
-				err  error
-			)
-			if owned {
-				snap, err = cl.StopProxy()
-			} else {
-				snap, err = cl.StartProxy()
-			}
-			if err != nil {
-				m.postLog(logErr, fmt.Sprintf("proxy: %v", err))
-				return
-			}
-			if snap != nil {
-				m.postEvent(uiMsg{kind: "daemon_state", daemonSnap: snap})
-			}
-		}()
-		return
-	}
-	if m.proxyOwned {
-		m.stopProxyIfOwned()
-		m.triggerScan()
-		return
-	}
-
-	if addr, isDaemon, active := daemon.FindActiveProxy(); active && !isDaemon {
-		m.addLog(logWarn, m.t("tui_log_cli_proxy_active", addr))
-		return
-	}
-	if runtime.GOOS == "linux" && os.Geteuid() == 0 && os.Getenv("SUDO_USER") != "" {
-		m.addLog(logWarn, m.t("tui_log_sudo_proxy_warn", env.ProxyVar))
-	}
-
-	m.addLog(logInfo, m.t("daemon_proxy_start_log"))
-
-	srv := proxy.NewServer(proxy.ListenAddr, proxy.DohURL)
-	srv.Pool.UpdateDNS(m.dnsMode, cloneDNSList(m.dnsProviders))
-	if pref := proxy.LoopbackAddrFromURL(env.GetProxyVar()); pref != "" && !proxy.IsProxyRunning(pref) {
-		srv.PreferredAddr = pref
-	}
-	srv.Pool.OnResolve = func(d proxy.ResolveDetail) {
-		subTag := "direct"
-		if d.Substituted {
-			subTag = "sub"
-		}
-		ipStr := ""
-		if len(d.IPs) > 0 {
-			ipStr = d.IPs[0]
-		}
-		m.postLog(logDNS, fmt.Sprintf("%s → %s (%s, %s, %dms)", d.Host, ipStr, d.Provider, subTag, d.Latency.Milliseconds()))
-	}
-	srv.OnConnect = func(host string, gate bool, target string, err error) {
-		if err != nil {
-			m.postLog(logErr, fmt.Sprintf("%s (%s): %v", host, target, err))
-			return
-		}
-		if gate {
-			m.postLog(logProxy, fmt.Sprintf("CONNECT %s → %s", host, target))
-		}
-	}
-
-	pCtx, pCancel := context.WithCancel(context.Background())
-	m.proxyServer = srv
-	m.proxyCancel = pCancel
-	m.proxyDone = make(chan error, 1)
-
-	go func() {
-		err := srv.Run(pCtx, func(addr string) {
-			proxyURL := "http://" + addr
-			if setErr := env.SetProxyVar(proxyURL); setErr != nil {
-				var fpe *env.ForeignProxyError
-				if errors.As(setErr, &fpe) {
-					m.postLog(logWarn, m.t("daemon_proxy_foreign_skipped", fpe.Source, fpe.Value, env.ProxyVar))
-				} else {
-					m.postLog(logWarn, fmt.Sprintf("%s: %v", env.ProxyVar, setErr))
-				}
-			} else if runtime.GOOS == "linux" {
-				m.postLog(logInfo, m.t("proxy_linux_env_tip", env.ProxyVar, proxyURL))
-			}
-			m.postEvent(uiMsg{kind: "proxy_ready", proxyStarted: addr})
-		})
-		m.proxyDone <- err
-		m.postEvent(uiMsg{kind: "proxy_exit", proxyErr: err})
-	}()
-}
-
-func (m *model) stopProxyIfOwned() {
-	m.stopProxy(false)
-}
-
-func (m *model) stopProxy(preserveEnv bool) {
-	if !m.proxyOwned && m.proxyCancel == nil {
-		return
-	}
-	addr := m.proxyAddr
-	if m.proxyCancel != nil {
-		m.proxyCancel()
-		m.proxyCancel = nil
-	}
-	if m.proxyDone != nil {
-		<-m.proxyDone
-		m.proxyDone = nil
-	}
-	if !preserveEnv && addr != "" && env.IsProxyOurs("http://"+addr) {
-		if err := env.RemoveProxyVar(); err != nil {
-			m.addLog(logWarn, fmt.Sprintf("%s cleanup: %v", env.ProxyVar, err))
-		}
-	}
-	m.proxyOwned = false
-	m.proxyAddr = ""
-	m.proxyServer = nil
 }
 
 func installSelectKey(inst discovery.Install) string {
@@ -2755,48 +1831,17 @@ func (m *model) buildDiagnosticLogReport() string {
 	exe, _ := os.Executable()
 	wd, _ := os.Getwd()
 
-	mode := "standalone"
-	if m.daemonClient != nil {
-		info := m.daemonClient.Info()
-		mode = fmt.Sprintf("tray-daemon (pid=%d, ipc=%s)", info.PID, info.Addr)
-	}
-
-	st := m.proxyStats
-	if m.proxyOwned && m.proxyServer != nil {
-		st = m.proxyServer.Stats()
-	}
-
 	b.WriteString("=== agy-patcher diagnostic log ===\n")
 	fmt.Fprintf(&b, "Generated: %s\n", now.Format(time.RFC3339))
 	fmt.Fprintf(&b, "Version: agpatcher v%s\n", m.version)
 	fmt.Fprintf(&b, "OS/Arch: %s\n", m.osLabel)
 	fmt.Fprintf(&b, "Language: %s\n", m.lang)
-	fmt.Fprintf(&b, "Mode: %s\n", mode)
 	fmt.Fprintf(&b, "Executable: %s\n", exe)
 	fmt.Fprintf(&b, "WorkingDir: %s\n", wd)
 
-	b.WriteString("\n[PROXY & ENV]\n")
+	b.WriteString("\n[ENV]\n")
 	fmt.Fprintf(&b, "%s: %s\n", env.ProxyVar, emptyOr(m.proxyEnv, "<not set>"))
 	fmt.Fprintf(&b, "SystemHTTPSProxy: %s\n", emptyOr(m.externalProxy, "<none>"))
-	fmt.Fprintf(&b, "ProxyOwned: %v\n", m.proxyOwned)
-	fmt.Fprintf(&b, "ProxyAddr: %s\n", emptyOr(m.proxyAddr, "<none>"))
-	if m.proxyNote != "" {
-		fmt.Fprintf(&b, "ProxyNote: %s\n", m.proxyNote)
-	}
-	fmt.Fprintf(&b, "Stats: active=%d total=%d gate=%d\n", st.Active, st.Total, st.Gate)
-	fmt.Fprintf(&b, "Autostart: %v\n", m.autostartOn)
-	fmt.Fprintf(&b, "DNSMode: %s\n", proxy.NormalizeDNSMode(m.dnsMode))
-	for i, sp := range m.dnsProviders {
-		enTag := "off"
-		if sp.Enabled {
-			enTag = "on"
-		}
-		fmt.Fprintf(&b, "  DNS[%d]: [%s] %s (%s) %s", i+1, enTag, sp.Name, sp.Kind, sp.Target)
-		if len(sp.FallbackIPs) > 0 {
-			fmt.Fprintf(&b, " fallback=[%s]", strings.Join(sp.FallbackIPs, ", "))
-		}
-		b.WriteByte('\n')
-	}
 
 	b.WriteString("\n[INSTALLATIONS]\n")
 	if len(m.manualPaths) > 0 {
@@ -2834,6 +1879,19 @@ func (m *model) buildDiagnosticLogReport() string {
 	return b.String()
 }
 
+func parseLogLevel(s string) logLevel {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "ok":
+		return logOK
+	case "warn":
+		return logWarn
+	case "err", "error":
+		return logErr
+	default:
+		return logInfo
+	}
+}
+
 func logLevelLabel(lvl logLevel) string {
 	switch lvl {
 	case logOK:
@@ -2842,10 +1900,6 @@ func logLevelLabel(lvl logLevel) string {
 		return "WARN"
 	case logErr:
 		return "ERR"
-	case logProxy:
-		return "PROXY"
-	case logDNS:
-		return "DNS"
 	default:
 		return "INFO"
 	}

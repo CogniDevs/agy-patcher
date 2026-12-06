@@ -9,28 +9,12 @@ import (
 	"agy-patcher/internal/hostenv"
 )
 
-// DNSProvider stores one user-configured or catalog DNS resolver entry in config.json.
-type DNSProvider struct {
-	Name        string   `json:"name"`
-	Kind        string   `json:"kind"`
-	Target      string   `json:"target"`
-	FallbackIPs []string `json:"fallback_ips,omitempty"`
-	Enabled     bool     `json:"enabled"`
-	Source      string   `json:"source,omitempty"`
-}
-
-// Config persists user preferences (language, custom paths, replacements, deselected targets, DNS) across sessions.
+// Config persists user preferences (language, custom paths, replacements, deselected targets) across sessions.
 type Config struct {
-	Lang             string            `json:"lang,omitempty"`
-	ManualPaths      []string          `json:"manual_paths,omitempty"`
-	ReplacedPaths    map[string]string `json:"replaced_paths,omitempty"`
-	Deselected       []string          `json:"deselected,omitempty"`
-	DNSMode          string            `json:"dns_mode,omitempty"`
-	DNSCatalogURL    string            `json:"dns_catalog_url,omitempty"`
-	DNSCustomized    bool              `json:"dns_customized,omitempty"`
-	DNSProviders     []DNSProvider     `json:"dns_providers,omitempty"`
-	UserDNSProviders []DNSProvider     `json:"user_dns_providers,omitempty"`
-	HiddenDNSKeys    []string          `json:"hidden_dns_keys,omitempty"`
+	Lang          string            `json:"lang,omitempty"`
+	ManualPaths   []string          `json:"manual_paths,omitempty"`
+	ReplacedPaths map[string]string `json:"replaced_paths,omitempty"`
+	Deselected    []string          `json:"deselected,omitempty"`
 }
 
 // FilePath returns the OS-appropriate config file location.

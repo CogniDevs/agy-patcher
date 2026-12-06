@@ -7,8 +7,6 @@ Cross-platform Go (`go 1.25`) utility (`agpatcher`) for patching Antigravity (De
 - `cmd/agpatcher/` — CLI entrypoint and command routing (`tui`, `patch`, `restore`, `clean`).
 - `pkg/patcher/`, `pkg/asar/`, `pkg/cleaner/` — binary/JS patching with backup/rollback, ASAR handling, and residual cleanup.
 - `pkg/discovery/`, `pkg/rupack/`, `pkg/tui/`, `pkg/i18n/` — installation discovery, `rupack` localization, TUI dashboard, and translations (`locales/`).
-- `pkg/daemon/`, `pkg/proxy/`, `pkg/tray/`, `pkg/autostart/` — legacy daemon/proxy/tray/autostart support.
-- `dns/` — DNS provider configs (`providers.json`).
 - `internal/hostenv/` — OS host environment helpers.
 
 ## Commands

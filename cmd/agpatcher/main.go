@@ -5,24 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 
-	"agy-patcher/pkg/autostart"
 	"agy-patcher/pkg/cleaner"
 	"agy-patcher/pkg/config"
-	"agy-patcher/pkg/daemon"
 	"agy-patcher/pkg/discovery"
 	"agy-patcher/pkg/env"
 	"agy-patcher/pkg/i18n"
 	"agy-patcher/pkg/linuxinstall"
 	"agy-patcher/pkg/patcher"
-	"agy-patcher/pkg/proxy"
 	"agy-patcher/pkg/rupack"
-	"agy-patcher/pkg/tray"
 	"agy-patcher/pkg/tui"
 )
 
@@ -34,10 +28,6 @@ type cliOptions struct {
 	command       string
 	subarg        string
 	force         bool
-	tray          bool
-	trayWorker    bool
-	withProxy     bool
-	noProxy       bool
 	systemInstall bool
 	noDesktop     bool
 	noSandbox     bool
@@ -79,35 +69,12 @@ func run(args []string) int {
 		return 1
 	}
 
-	if opts.trayWorker {
-		if err := tray.RunTray(tray.LaunchOptions{Version: version, Lang: lang, StartProxy: !opts.noProxy}); err != nil {
-			if errors.Is(err, tray.ErrAlreadyRunning) {
-				return 0
-			}
-			fmt.Fprintf(os.Stderr, "Tray error: %v\n", err)
-			return 1
-		}
-		return 0
-	}
-
-	if opts.tray || opts.command == "tray" {
-		if err := tray.HideAndRelaunchDetached(tray.LaunchOptions{Version: version, Lang: lang, StartProxy: !opts.noProxy}); err != nil {
-			if errors.Is(err, tray.ErrAlreadyRunning) {
-				return 0
-			}
-			fmt.Fprintf(os.Stderr, "Tray error: %v\n", err)
-			return 1
-		}
-		return 0
-	}
-
 	if opts.command == "" {
 		if tui.IsInteractive() {
 			if err := tui.RunWithOptions(tui.Options{
-				Version:        version,
-				Lang:           lang,
-				InitialPath:    opts.path,
-				AutoStartProxy: opts.withProxy,
+				Version:     version,
+				Lang:        lang,
+				InitialPath: opts.path,
 			}); err != nil {
 				fmt.Fprintf(os.Stderr, "TUI error: %v\n", err)
 				return 1
@@ -121,23 +88,14 @@ func run(args []string) int {
 	switch opts.command {
 	case "tui", "--tui":
 		if err := tui.RunWithOptions(tui.Options{
-			Version:        version,
-			Lang:           lang,
-			InitialPath:    opts.path,
-			AutoStartProxy: opts.withProxy,
+			Version:     version,
+			Lang:        lang,
+			InitialPath: opts.path,
 		}); err != nil {
 			fmt.Fprintf(os.Stderr, "TUI error: %v\n", err)
 			return 1
 		}
 		return 0
-	case "open-tui":
-		if err := tray.SpawnTUIWindow(tray.LaunchOptions{Version: version, Lang: lang}); err != nil {
-			fmt.Fprintf(os.Stderr, "Open TUI error: %v\n", err)
-			return 1
-		}
-		return 0
-	case "autostart":
-		return handleAutostart(opts.subarg)
 	case "patch":
 		return handlePatch(opts.path)
 	case "restore":
@@ -148,10 +106,6 @@ func run(args []string) int {
 		return handleRURestore(opts.path)
 	case "install":
 		return handleLinuxInstall(opts)
-	case "proxy":
-		return handleProxy()
-	case "dns-check":
-		return handleDNSCheck(opts.force)
 	case "clean":
 		return handleClean(opts.path)
 	case "status":
@@ -194,14 +148,6 @@ func parseArgs(args []string) (cliOptions, error) {
 			opts.path = strings.TrimPrefix(arg, "--path=")
 		case arg == "--force" || arg == "-f":
 			opts.force = true
-		case arg == "--tray":
-			opts.tray = true
-		case arg == "--tray-worker":
-			opts.trayWorker = true
-		case arg == "--with-proxy":
-			opts.withProxy = true
-		case arg == "--no-proxy":
-			opts.noProxy = true
 		case arg == "--system":
 			opts.systemInstall = true
 		case arg == "--no-desktop":
@@ -228,8 +174,6 @@ func printUsage() {
 	fmt.Println(i18n.Get("cmd_usage"))
 	fmt.Println(i18n.Get("cmd_commands"))
 	fmt.Printf("  tui        - %s\n", i18n.Get("cmd_tui"))
-	fmt.Printf("  tray       - %s\n", i18n.Get("cmd_tray"))
-	fmt.Printf("  autostart  - %s\n", i18n.Get("cmd_autostart"))
 	fmt.Printf("  patch      - %s\n", i18n.Get("cmd_patch"))
 	if runtime.GOOS == "linux" {
 		fmt.Printf("  install    - %s\n", i18n.Get("cmd_install"))
@@ -237,43 +181,10 @@ func printUsage() {
 	fmt.Printf("  restore    - %s\n", i18n.Get("cmd_restore"))
 	fmt.Printf("  ru-install - %s\n", i18n.Get("cmd_ru_install"))
 	fmt.Printf("  ru-restore - %s\n", i18n.Get("cmd_ru_restore"))
-	fmt.Printf("  proxy      - %s\n", i18n.Get("cmd_proxy"))
-	fmt.Printf("  dns-check  - %s\n", i18n.Get("cmd_dns_check"))
 	fmt.Printf("  clean      - %s\n", i18n.Get("cmd_clean"))
 	fmt.Printf("  status     - %s\n", i18n.Get("cmd_status"))
 	fmt.Printf("  version    - %s\n", i18n.Get("cmd_version"))
 	fmt.Printf("  help       - %s\n", i18n.Get("cmd_help"))
-}
-
-func handleAutostart(sub string) int {
-	switch strings.ToLower(sub) {
-	case "", "status":
-		enabled, target := autostart.IsEnabled()
-		if enabled {
-			fmt.Printf("Autostart: enabled (%s)\n", target)
-		} else {
-			fmt.Println("Autostart: disabled")
-		}
-		return 0
-	case "on", "enable":
-		p, err := autostart.Enable()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Autostart enable failed: %v\n", err)
-			return 1
-		}
-		fmt.Printf("Autostart enabled: %s --tray\n", p)
-		return 0
-	case "off", "disable":
-		if err := autostart.Disable(); err != nil {
-			fmt.Fprintf(os.Stderr, "Autostart disable failed: %v\n", err)
-			return 1
-		}
-		fmt.Println("Autostart disabled.")
-		return 0
-	default:
-		fmt.Fprintf(os.Stderr, "Usage: agpatcher autostart [on|off|status]\n")
-		return 1
-	}
 }
 
 func resolveInstalls(manualPath string) ([]discovery.Install, bool) {
@@ -445,95 +356,6 @@ func handleRestore(manualPath string) int {
 	return 0
 }
 
-func handleProxy() int {
-	if runtime.GOOS == "linux" && os.Geteuid() == 0 && os.Getenv("SUDO_USER") != "" {
-		fmt.Printf(i18n.Get("proxy_sudo_warn")+"\n", env.ProxyVar)
-	}
-	fmt.Printf(i18n.Get("proxy_start")+"\n", proxy.ListenAddr)
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	srv := proxy.NewServer(proxy.ListenAddr, proxy.DohURL)
-	dnsMode, dnsProviders := daemon.EffectiveDNS(config.Load())
-	srv.Pool.UpdateDNS(dnsMode, dnsProviders)
-	if pref := proxy.LoopbackAddrFromURL(env.GetProxyVar()); pref != "" && !proxy.IsProxyRunning(pref) {
-		srv.PreferredAddr = pref
-	}
-
-	proxyURL := "http://" + proxy.ListenAddr
-	envApplied := false
-	defer daemon.UnregisterStandaloneProxy()
-
-	err := srv.Run(ctx, func(addr string) {
-		_ = daemon.RegisterStandaloneProxy(addr)
-		fmt.Printf(i18n.Get("proxy_listening")+"\n", addr)
-		fmt.Println(i18n.Get("proxy_stop"))
-
-		proxyURL = "http://" + addr
-		if setErr := env.SetProxyVar(proxyURL); setErr != nil {
-			var fpe *env.ForeignProxyError
-			if errors.As(setErr, &fpe) {
-				fmt.Printf(i18n.Get("proxy_foreign_warn")+"\n", fpe.Source, fpe.Value, env.ProxyVar)
-			} else {
-				fmt.Printf(i18n.Get("proxy_env_warn")+"\n", setErr)
-			}
-		} else {
-			envApplied = true
-			if runtime.GOOS == "linux" {
-				fmt.Printf(i18n.Get("proxy_linux_env_tip")+"\n", env.ProxyVar, proxyURL)
-			}
-		}
-	})
-
-	if envApplied && env.IsProxyOurs(proxyURL) {
-		fmt.Println(i18n.Get("proxy_stopping"))
-		if rmErr := env.RemoveProxyVar(); rmErr != nil {
-			fmt.Printf(i18n.Get("proxy_env_clean_warn")+"\n", rmErr)
-		}
-	}
-
-	if err != nil {
-		fmt.Printf(i18n.Get("proxy_err")+"\n", err)
-		return 1
-	}
-	return 0
-}
-
-func handleDNSCheck(syncRepo bool) int {
-	cfg := config.Load()
-	_, list := daemon.EffectiveDNS(cfg)
-	if syncRepo {
-		if cat, err := proxy.FetchRepoCatalog(context.Background(), cfg.DNSCatalogURL, ""); err == nil {
-			list, _ = proxy.SyncCatalogProviders(list, nil, cat.Providers)
-		} else {
-			list, _ = proxy.SyncCatalogProviders(list, nil, proxy.EmbeddedCatalog().Providers)
-		}
-	} else {
-		list, _ = proxy.SyncCatalogProviders(list, nil, proxy.EmbeddedCatalog().Providers)
-	}
-
-	fmt.Printf(i18n.Get("tui_log_dns_check_start")+"\n", len(list))
-	results := proxy.ProbeProviders(context.Background(), list, proxy.ProbeOptions{})
-	subCount := 0
-	for _, r := range results {
-		label := fmt.Sprintf("%s [%s]", r.Name, strings.ToUpper(r.Kind))
-		switch r.Status {
-		case proxy.ProbeSub:
-			subCount++
-			fmt.Printf(i18n.Get("tui_log_dns_check_sub")+"\n", label, r.LatencyMs, r.Summary)
-		case proxy.ProbeDirect:
-			fmt.Printf(i18n.Get("tui_log_dns_check_direct")+"\n", label, r.LatencyMs)
-		case proxy.ProbeTLSErr:
-			fmt.Printf(i18n.Get("tui_log_dns_check_tlserr")+"\n", label, r.LatencyMs, r.Summary)
-		default:
-			fmt.Printf(i18n.Get("tui_log_dns_check_err")+"\n", label, r.LatencyMs, r.Summary)
-		}
-	}
-	fmt.Printf(i18n.Get("tui_log_dns_check_done")+"\n", subCount, len(results))
-	return 0
-}
-
 func handleRUInstall(manualPath string, force bool) int {
 	installs, ok := resolveInstalls(manualPath)
 	if !ok {
@@ -637,10 +459,6 @@ func handleRURestore(manualPath string) int {
 func handleClean(manualPath string) int {
 	fmt.Println(i18n.Get("clean_start"))
 
-	if cl, _, err := daemon.Connect(); err == nil {
-		_ = cl.Shutdown()
-	}
-
 	var installs []discovery.Install
 	if manualPath != "" {
 		if inst := discovery.ResolveManualPath(manualPath); inst != nil {
@@ -679,10 +497,6 @@ func handleClean(manualPath string) int {
 		fmt.Println(i18n.Get("clean_env_ok"))
 	}
 
-	if err := autostart.RemoveAll(); err != nil {
-		fmt.Printf(i18n.Get("clean_env_err")+"\n", err)
-		hasErrors = true
-	}
 	if err := config.Remove(); err != nil {
 		fmt.Printf(i18n.Get("clean_env_err")+"\n", err)
 		hasErrors = true
@@ -770,11 +584,5 @@ func handleStatus(manualPath string) int {
 		proxyVar = i18n.Get("status_proxy_var_unset")
 	}
 	fmt.Printf(i18n.Get("status_proxy_var")+"\n", env.ProxyVar, proxyVar)
-
-	if runningAddr, _, ok := daemon.FindActiveProxy(); ok {
-		fmt.Printf(i18n.Get("status_proxy_running")+"\n", runningAddr)
-	} else {
-		fmt.Printf(i18n.Get("status_proxy_stopped")+"\n", proxy.ListenAddr)
-	}
 	return 0
 }

@@ -17,18 +17,7 @@ func TestSaveLoadAndRemoveConfig(t *testing.T) {
 		ReplacedPaths: map[string]string{
 			"desktop|c:\\ag": `D:\Moved\Antigravity`,
 		},
-		Deselected:    []string{"desktop|c:\\ag"},
-		DNSMode:       "strict",
-		DNSCatalogURL: "https://example.invalid/providers.json",
-		DNSCustomized: true,
-		DNSProviders: []DNSProvider{
-			{Name: "custom.doh", Kind: "doh", Target: "https://dns.example/dns-query", FallbackIPs: []string{"1.2.3.4"}, Enabled: true, Source: "user"},
-			{Name: "udp-1", Kind: "udp", Target: "9.9.9.9:53", Enabled: false, Source: "catalog"},
-		},
-		UserDNSProviders: []DNSProvider{
-			{Name: "custom.doh", Kind: "doh", Target: "https://dns.example/dns-query", FallbackIPs: []string{"1.2.3.4"}, Enabled: true, Source: "user"},
-		},
-		HiddenDNSKeys: []string{"udp|9.9.9.9:53"},
+		Deselected: []string{"desktop|c:\\ag"},
 	}
 	if err := Save(want); err != nil {
 		t.Fatalf("Save failed: %v", err)
@@ -40,12 +29,6 @@ func TestSaveLoadAndRemoveConfig(t *testing.T) {
 	}
 	if got.ReplacedPaths["desktop|c:\\ag"] != `D:\Moved\Antigravity` {
 		t.Fatalf("expected replaced path persisted, got %+v", got.ReplacedPaths)
-	}
-	if got.DNSMode != "strict" || !got.DNSCustomized || len(got.DNSProviders) != 2 || got.DNSProviders[1].Enabled {
-		t.Fatalf("expected custom DNS persisted, got mode=%q custom=%v providers=%+v", got.DNSMode, got.DNSCustomized, got.DNSProviders)
-	}
-	if got.DNSCatalogURL != want.DNSCatalogURL || len(got.UserDNSProviders) != 1 || got.UserDNSProviders[0].Source != "user" || len(got.HiddenDNSKeys) != 1 {
-		t.Fatalf("expected separated user DNS / catalog URL / hidden keys persisted, got %+v", got)
 	}
 
 	// Verify SaveTo/LoadFrom normalization

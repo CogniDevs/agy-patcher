@@ -63,13 +63,11 @@ func (inst Install) TargetPaths() []string {
 	return out
 }
 
-// FindInstalls discovers Antigravity installations across the host OS, editor extensions,
-// JetBrains plugins, and PATH.
+// FindInstalls discovers Antigravity installations across the host OS, editor extensions, and PATH.
 func FindInstalls() []Install {
 	home := hostenv.EffectiveHomeDir()
 	installs := findPlatformInstalls()
 	installs = append(installs, scanEditorExtensions(home)...)
-	installs = append(installs, scanJetBrainsInstalls(home)...)
 	installs = append(installs, findCLIInPath()...)
 	return dedupeInstalls(installs)
 }
