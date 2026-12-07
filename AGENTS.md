@@ -17,6 +17,8 @@ Cross-platform Go (`go 1.25`) utility (`agpatcher`) for patching Antigravity (De
 ## Engineering Rules
 - **Backup before mutate**: Always preserve backups and clean rollback paths in `pkg/patcher/` and `pkg/rupack/`.
 - **Cross-OS safety**: Keep `windows`, `linux`, and `darwin` build paths intact (check locked files / updater busy states before patching).
+- **No script hosts**: Do not invoke script hosts (`powershell`, `cmd /c`, `sh -c`) in shipped binaries or `LaunchInUserSession` — use direct argv execution or native OS APIs.
+- **Hostile-input & bounded allocations**: Treat ASAR archives and JSON configs in `pkg/asar/` / `pkg/patcher/` as hostile (bound allocations, add crash inputs to regression tests, and verify backup/rollback via fault-injection checks).
 - **Commit discipline**: English Conventional Commits (`feat(scope): ...`, `fix(scope): ...`, `docs(scope): ...`). Zero emojis in commits, code, and docs.
 
 ## Tooling & MCP
